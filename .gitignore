@@ -1,0 +1,8 @@
+# 构建产物（均可再生成，不入库）
+build-isa3/
+cmake-build-debug/
+cmake-build-release/
+Jadeight2
+*.o
+*.so
+.idea/
