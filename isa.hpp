@@ -483,11 +483,11 @@ public:
 // ============================================================================
 // 全小端：
 //   [0..4)   magic "J3BC"
-//   [4..8)   u32 version = 3
+//   [4..8)   u32 version = 4
 //   [8..12)  u32 funcCount
 //   [12..16) u32 codeSize
 //   [16..20) u32 entryFunc（入口函数下标；j8c 的 main 不一定是 0 号函数）
-//   [20..)   funcCount × 20B：{ offset, size, argSize, retSize, entry }
+//   [20..)   funcCount × 12B：{ offset:u32, size:u32, argSize:u16, retSize:u16 }
 //   ...      codeSize 字节码
 // 函数在码流中首尾相接；JMP/BRANCH 的标签偏移是**函数相对**的，所以函数在模块内
 // 位置无关，模块也可以整体重定位。
@@ -511,32 +511,35 @@ struct ModuleImage {
     [[nodiscard]] std::vector<uint8_t> serialize() const {
         std::vector<uint8_t> out;
         out.push_back('J'); out.push_back('3'); out.push_back('B'); out.push_back('C');
-        putU32(out, 3);
+        putU32(out, 4);
         putU32(out, static_cast<uint32_t>(funcs.size()));
         putU32(out, static_cast<uint32_t>(code.size()));
         putU32(out, entryFunc);
         for (const auto& f : funcs) {
             putU32(out, f.offset); putU32(out, f.size);
-            putU32(out, f.argSize); putU32(out, f.retSize); putU32(out, f.entry);
+            out.push_back(uint8_t(f.argSize)); out.push_back(uint8_t(f.argSize >> 8));
+            out.push_back(uint8_t(f.retSize)); out.push_back(uint8_t(f.retSize >> 8));
         }
         out.insert(out.end(), code.begin(), code.end());
         return out;
     }
     bool deserialize(const uint8_t* p, size_t n) {
         if (n < 20 || p[0] != 'J' || p[1] != '3' || p[2] != 'B' || p[3] != 'C') return false;
-        if (getU32(p + 4) != 3) return false;
+        if (getU32(p + 4) != 4) return false;
         const uint32_t fc = getU32(p + 8), cs = getU32(p + 12);
-        if (n < 20 + size_t(fc) * 20 + cs) return false;
+        if (n < 20 + size_t(fc) * 12 + cs) return false;
         entryFunc = getU32(p + 16);
         funcs.clear();
         for (uint32_t i = 0; i < fc; ++i) {
-            const uint8_t* q = p + 20 + size_t(i) * 20;
+            const uint8_t* q = p + 20 + size_t(i) * 12;
             ModuleFunc f;
             f.offset = getU32(q); f.size = getU32(q + 4);
-            f.argSize = getU32(q + 8); f.retSize = getU32(q + 12); f.entry = getU32(q + 16);
+            f.argSize = uint32_t(q[8]) | (uint32_t(q[9]) << 8);
+            f.retSize = uint32_t(q[10]) | (uint32_t(q[11]) << 8);
+            f.entry = f.offset;   // v4 不再单独存 entry（恒等于 offset）
             funcs.push_back(f);
         }
-        code.assign(p + 20 + size_t(fc) * 20, p + 20 + size_t(fc) * 20 + cs);
+        code.assign(p + 20 + size_t(fc) * 12, p + 20 + size_t(fc) * 12 + cs);
         return true;
     }
 };
