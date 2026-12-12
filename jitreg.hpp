@@ -742,7 +742,7 @@ void Compiler::planLoops() {
             }
             int phys = -1;
             // RAX 被 BRANCH 取条件、flush 用；RCX 被变长移位用 → 不分配给循环槽
-            for (int c : kPool) if (c != RAX && c != RCX && !usedPhys.count(c)) { phys = c; break; }
+            for (int c : kPool) if (c != RAX && c != RCX && c != R8 && c != R9 && !usedPhys.count(c)) { phys = c; break; }
             if (phys < 0) break;
             usedPhys.insert(phys);
             allocated.insert(sl);
@@ -769,6 +769,13 @@ bool Compiler::run(std::vector<uint8_t>& out) {
     if (!analyze()) {
         if (std::getenv("JADEIGHT_REGJIT_DEBUG")) std::fprintf(stderr, "[jitreg] bail: %s\n", why_.c_str());
         return false;
+    }
+    if (std::getenv("JADEIGHT_DUMP_BC")) {
+        for (uint32_t o : offs_) {
+            const uint8_t* q = fn_ + o;
+            std::fprintf(stderr, "%5u %-12s td=%u r=%u m=%u off=%u tgt=%u\n", o,
+                         opName(q[0]).data(), q[1], q[2], q[3], rd32(fn_ + o + 4), rd32(fn_ + o + 1));
+        }
     }
     if (std::getenv("JADEIGHT_LOOPALLOC")) {
         bool skip = false;
@@ -822,6 +829,14 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         e_.v[f.at + 3] = static_cast<uint8_t>(r32 >> 24);
     }
     out = std::move(e_.v);
+    if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
+        std::fprintf(stderr, "[jitreg] ok fn=%u bc=%u code=%zu\n",
+                     unsigned(fn_ - vm_->module.code()), unsigned(n_), out.size());
+    if (std::getenv("JADEIGHT_DUMP_REG")) {
+        char nm[64];
+        std::snprintf(nm, sizeof nm, "/tmp/reg_%u.bin", unsigned(fn_ - vm_->module.code()));
+        if (FILE* f = std::fopen(nm, "wb")) { std::fwrite(out.data(), 1, out.size(), f); std::fclose(f); }
+    }
     return true;
 }
 

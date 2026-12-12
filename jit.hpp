@@ -101,7 +101,12 @@ struct Enc {
     void imulRR(int dst, int src) { rex(true, dst, 0, src); db(0x0F); db(0xAF); modrm(3, dst, src); }
     void unaryF7(uint8_t ext, int r) { rex(true, 0, 0, r); db(0xF7); modrm(3, ext, r); }
     void shiftCL(uint8_t ext, int r) { rex(true, 0, 0, r); db(0xD3); modrm(3, ext, r); }
-    void setcc(uint8_t cc, int r) { db(0x0F); db(uint8_t(0x90 | cc)); modrm(3, 0, r); }
+    // setcc 目标是 8 位寄存器：SI/DI/SP/BP（码 4..7）与 r8..r15 必须带 REX，
+    // 否则 rm=6 被解释成 DH、rm=7 成 BH —— 会静默写错寄存器。
+    void setcc(uint8_t cc, int r) {
+        if (r >= 4) rex(false, 0, 0, r);
+        db(0x0F); db(uint8_t(0x90 | cc)); modrm(3, 0, r);
+    }
     void movzxRR(int dst, int src) { rex(true, dst, 0, src); db(0x0F); db(0xB6); modrm(3, dst, src); }
     void testR8(int a, int b) { db(0x84); modrm(3, b, a); }
     void jcc(uint8_t cc, int32_t rel) { db(0x0F); db(uint8_t(0x80 | cc)); dd(uint32_t(rel)); }
@@ -223,16 +228,28 @@ inline void jitCvt(Thread* t, uint32_t src, uint32_t dst) {
 }
 // 整数除/余：0 除得 0、MIN/-1 回绕 —— 语义与解释器一致，故不内联（原生 div 会 #DE）
 inline void jitIntDiv(Thread* t, uint32_t td, uint32_t isRem) {
+    // 除零在解释器里是异常（RAISE）；JIT 里没法把 C 栈 unwind 回字节码处理器，
+    // 所以保持与解释器一致的**对外行为**：同样的 stderr + 退出码。
+    // （含 try/catch 的函数不进 JIT，处理器栈为空时才可能走到这里。）
+    bool zero = false;
     withIntType(static_cast<uint8_t>(td), [&]<typename T>() {
-        T b = popT<T>(*t), a = popT<T>(*t), r = 0;
-        if (b != 0) {
-            if constexpr (std::is_signed_v<T>) {
-                if (a == std::numeric_limits<T>::min() && b == static_cast<T>(-1)) r = isRem ? 0 : a;
-                else r = isRem ? static_cast<T>(a % b) : static_cast<T>(a / b);
-            } else r = isRem ? static_cast<T>(a % b) : static_cast<T>(a / b);
-        }
+        T b = popT<T>(*t), a = popT<T>(*t);
+        if (b == 0) { zero = true; return; }
+        T r = 0;
+        if constexpr (std::is_signed_v<T>) {
+            if (a == std::numeric_limits<T>::min() && b == static_cast<T>(-1)) r = isRem ? 0 : a;
+            else r = isRem ? static_cast<T>(a % b) : static_cast<T>(a / b);
+        } else r = isRem ? static_cast<T>(a % b) : static_cast<T>(a / b);
         pushT<T>(*t, r);
     });
+    if (zero) {
+        std::fprintf(stderr, "jadeight: uncaught error: %s\n",
+                     isRem ? "integer remainder by zero" : "integer division by zero");
+        t->state.store(2);
+        t->exitCode = 3;
+        std::fflush(nullptr);
+        std::_Exit(1);
+    }
 }
 inline void jitNegFloat(Thread* t, uint32_t td) {
     if (td == TD_F32) pushT<float>(*t, -popT<float>(*t));
@@ -270,7 +287,14 @@ inline void jitAtomic(Thread* t, uint32_t op, uint32_t td, uint32_t reg, uint32_
     }
 }
 inline void jitFfiCall(Thread* t, uint8_t idx, uint32_t argOff, uint32_t retOff) {
-    if (externFn[idx].cif == nullptr) { t->state.store(2); return; }
+    if (externFn[idx].cif == nullptr) {
+        // 解释器在这里 RAISE；JIT 无法 unwind 回字节码处理器，保持对外行为一致
+        std::fprintf(stderr, "jadeight: uncaught error: unresolved extern function %u\n", unsigned(idx));
+        t->state.store(2);
+        t->exitCode = 3;
+        std::fflush(nullptr);
+        std::_Exit(1);
+    }
     const ffi_cif* cif = externFn[idx].cif;
     void* avalue[64];
     uint8_t* ap = t->slot(argOff);
@@ -1172,9 +1196,9 @@ inline bool Jit::compile(const uint8_t* fnStart, uint32_t fnSize, std::vector<ui
     using namespace jitx;
     if (!fnStart || fnSize == 0) return false;
     const uint8_t* fnEnd = fnStart + fnSize;
-    // 寄存器分配层（块内值缓存 + 直接发射）：覆盖不到就回退到下面的模板 JIT。
-    // 用 JADEIGHT_REGJIT 开关是为了保留 A/B 对照。
-    if (std::getenv("JADEIGHT_REGJIT")) {
+    // 寄存器分配层（块内值缓存 + 直接发射）：默认启用，覆盖不到就回退到下面的模板 JIT。
+    // JADEIGHT_NO_REGJIT=1 可关掉（A/B 对照 / 出问题时兜底）。
+    if (!std::getenv("JADEIGHT_NO_REGJIT")) {
         std::vector<uint8_t> rc;
         if (jitreg::compileFn(vm_, fnStart, fnSize, rc)) {
             out = std::move(rc);
