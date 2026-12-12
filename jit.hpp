@@ -182,15 +182,15 @@ inline void jitGetSystem(Thread* t) {
     pushT<uint64_t>(*t, info);
 }
 inline void jitCout(Thread* t, uint32_t td) {
-    if (td == TD_F32) { std::cout << static_cast<double>(popT<float>(*t)) << '\n'; return; }
-    if (td == TD_F64) { std::cout << popT<double>(*t) << '\n'; return; }
+    if (td == TD_F32) { std::cout << static_cast<double>(popT<float>(*t)); return; }
+    if (td == TD_F64) { std::cout << popT<double>(*t); return; }
     const uint8_t w = tdBytes(static_cast<uint8_t>(td));
     t->stackPtr -= w;
     uint64_t raw = loadRaw(t->stack + t->stackPtr, w);
     if (tdSigned(static_cast<uint8_t>(td)) && w < 8) raw = signExtend(raw, w);
-    if (w == 1) std::cout << static_cast<char>(raw) << '\n';
-    else if (tdSigned(static_cast<uint8_t>(td))) std::cout << static_cast<long long>(static_cast<int64_t>(raw)) << '\n';
-    else std::cout << static_cast<unsigned long long>(raw) << '\n';
+    if (w == 1) std::cout << static_cast<char>(raw);
+    else if (tdSigned(static_cast<uint8_t>(td))) std::cout << static_cast<long long>(static_cast<int64_t>(raw));
+    else std::cout << static_cast<unsigned long long>(raw);
 }
 inline void jitSqrtLog(Thread* t, uint32_t td, uint32_t isLog) {
     double v;

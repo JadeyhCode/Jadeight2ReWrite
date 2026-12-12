@@ -971,11 +971,12 @@ static void execute(Thread& t) {
         p += 2;
         bool ok = withIntType(td, [&]<typename T>() {
             T v = popT<T>(t);
-            if constexpr (sizeof(T) == 1) std::cout << static_cast<char>(v) << '\n';
-            else if constexpr (std::is_signed_v<T>) std::cout << static_cast<long long>(v) << '\n';
-            else std::cout << static_cast<unsigned long long>(v) << '\n';
+            // COUT 只输出值本身；print 的换行由编译器在 print 之后补一条 COUT u8 '\n'
+            if constexpr (sizeof(T) == 1) std::cout << static_cast<char>(v);
+            else if constexpr (std::is_signed_v<T>) std::cout << static_cast<long long>(v);
+            else std::cout << static_cast<unsigned long long>(v);
         });
-        if (!ok) ok = withFpType(td, [&]<typename T>() { std::cout << static_cast<double>(popT<T>(t)) << '\n'; });
+        if (!ok) ok = withFpType(td, [&]<typename T>() { std::cout << static_cast<double>(popT<T>(t)); });
         if (!ok) goto L_TRAP;
         DISPATCH;
     }

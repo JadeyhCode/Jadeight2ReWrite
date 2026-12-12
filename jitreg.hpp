@@ -623,8 +623,10 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             spillAll();
             for (const LoopAlloc& L : loops_)
                 if (at >= L.start && at <= L.end) storeSlot(e_, L.phys, static_cast<int32_t>(L.off), L.w);
-            e_.memReg0F(0xB6, RAX, R11, static_cast<int32_t>(sp - 1), true);
-            e_.db(0x85); e_.modrm(3, RAX, RAX);
+            // cmp byte [r11+cond], 0; jne rel32 —— 省掉一次 movzx
+            e_.db(0x41); e_.db(0x80); e_.modrm(2, 7, 4); e_.sib(0, 4, R11);
+            e_.dd(static_cast<uint32_t>(static_cast<int32_t>(sp - 1)));
+            e_.db(0);
             e_.db(0x0F); e_.db(0x85); e_.dd(0);
             fixJump(rd32(p + 1));
             return true;
