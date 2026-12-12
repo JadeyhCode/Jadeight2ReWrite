@@ -2,7 +2,7 @@
 // Jadeight2ReWrite —— 合并式指令集虚拟机（ISA v3）
 // ============================================================================
 // 与 Jadeight2 的架构差异（本文件即实现）：
-//   1. 指令合并：178 → 68 条 opcode（跳转只有标签跳转，无相对跳转）。宽度/符号/浮点降级为「类型描述符」参数，
+//   1. 指令合并：178 → 68 条 opcode（加异常三件套后 71 条）（跳转只有标签跳转，无相对跳转）。宽度/符号/浮点降级为「类型描述符」参数，
 //      只在实现真的不同处（DIV/REM/SHR/大小比较/加宽/CVT）读取 sign 位。
 //   2. save = 模块：一块连续只读字节码 + 函数目录，原生存 N 个函数；
 //      CALL/RET 用**每线程帧栈**，不再为每次调用 new 一个 DataSave + 解释器嵌套。
@@ -242,6 +242,18 @@ struct Thread {
     uint32_t fnBase = 0;           // 当前函数在模块内的起点：JMP/BRANCH 目标是函数相对偏移
     uint32_t frameFloor = 1;       // 解释器 RET 的下界：帧数降到它就算本函数返回（JIT 回退用）
 
+    // 异常处理帧：TRY_BEGIN 压入，TRY_END / 展开时弹出，保存"回到 catch 现场"所需的全部状态
+    struct Handler {
+        const uint8_t* retP = nullptr; // catch 的字节码地址
+        uint32_t fnBase = 0;
+        uint64_t stackPtr = 0;
+        uint32_t scopeDepth = 0;
+        uint64_t r14 = 0, r15 = 0;
+        uint32_t frameDepth = 0;       // 装处理器时的帧数：展开时弹回它
+    };
+    std::vector<Handler> handlers;
+    char errorMsg[256] = {};           // 最近一次错误消息（未捕获时打到 stderr）
+
     std::atomic<int> state{0}; // 0=运行 1=正常结束 2=非法
     int exitCode = 0;
     std::thread osThread;
@@ -411,6 +423,30 @@ static int32_t dlRegister(void* fn, const char* sig) {
 //   - 第二层：类型描述符 → 特化 C++ 类型（withIntType/withFpType，编译期展开）
 // ============================================================================
 
+// 异常展开：弹掉比处理器更深的帧，恢复寄存器/栈指针/作用域深度，返回 catch 的字节码地址。
+// 没有处理器时返回 nullptr（调用方负责报错并终止线程）。
+static const uint8_t* unwindToHandler(Thread& t, const char* msg) {
+    if (msg) {
+        std::snprintf(t.errorMsg, sizeof(t.errorMsg), "%s", msg);
+    }
+    if (t.handlers.empty()) return nullptr;
+    Thread::Handler h = t.handlers.back();
+    t.handlers.pop_back();
+    while (t.frames.size() > h.frameDepth) t.frames.pop_back();
+    t.stackPtr = h.stackPtr;
+    t.scopeDepth = h.scopeDepth;
+    t.regs[14] = h.r14;
+    t.regs[15] = h.r15;
+    t.fnBase = h.fnBase;
+    return h.retP;
+}
+
+static void uncaughtError(Thread& t) {
+    std::fprintf(stderr, "jadeight: uncaught error: %s\n", t.errorMsg[0] ? t.errorMsg : "unknown error");
+    t.state.store(2);
+    t.exitCode = 3;
+}
+
 static void execute(Thread& t) {
     VM& vm = *t.vm;
     const save& mod = vm.module;
@@ -427,6 +463,8 @@ static void execute(Thread& t) {
         tbl[OP_CALL] = &&L_CALL;
         tbl[OP_CALL_IND] = &&L_CALL_IND; tbl[OP_RET] = &&L_RET;
         tbl[OP_JMP_IND] = &&L_JMP_IND;
+        tbl[OP_TRY_BEGIN] = &&L_TRY_BEGIN; tbl[OP_THROW] = &&L_THROW;
+        tbl[OP_TRY_END] = &&L_TRY_END;
         tbl[OP_STACK_INIT] = &&L_STACK_INIT; tbl[OP_SCOPE_PUSH] = &&L_SCOPE_PUSH;
         tbl[OP_SCOPE_POP] = &&L_SCOPE_POP;   tbl[OP_STACK_MOVE] = &&L_STACK_MOVE;
         tbl[OP_STACK_ALLOC] = &&L_STACK_ALLOC;
@@ -465,6 +503,12 @@ static void execute(Thread& t) {
 #define NEXT(n)  do { p += (n); DISPATCH; } while (0)
 #define SCOPE_BASE (t.scopeBase())
 #define SLOT(off)  (t.stack + SCOPE_BASE + (off))
+// 抛出一个错误：有 catch 就跳过去，没有就报错并终止线程
+#define RAISE(msg) do { \
+    const uint8_t* tg_ = unwindToHandler(t, (msg)); \
+    if (!tg_) { uncaughtError(t); goto L_END; } \
+    p = tg_; DISPATCH; \
+} while (0)
 
     DISPATCH;
 
@@ -485,6 +529,29 @@ static void execute(Thread& t) {
         p = reinterpret_cast<const uint8_t*>(abs);
         t.fnBase = static_cast<uint32_t>(p - base); // 落点可能落在别的函数：重算标签基址
         DISPATCH;
+    }
+
+    // TRY_BEGIN(label)：压异常处理帧；THROW(msgOff)：抛错；TRY_END：正常结束 try
+    L_TRY_BEGIN: {
+        Thread::Handler h;
+        h.retP = base + t.fnBase + rdLE<uint32_t>(p + 1);
+        h.fnBase = t.fnBase;
+        h.stackPtr = t.stackPtr;
+        h.scopeDepth = t.scopeDepth;
+        h.r14 = regs[14];
+        h.r15 = regs[15];
+        h.frameDepth = static_cast<uint32_t>(t.frames.size());
+        t.handlers.push_back(h);
+        NEXT(5);
+    }
+    L_TRY_END: {
+        if (!t.handlers.empty()) t.handlers.pop_back();
+        NEXT(1);
+    }
+    L_THROW: {
+        const uint32_t msgOff = rdLE<uint32_t>(p + 1);
+        const char* msg = reinterpret_cast<const char*>(base + t.fnBase + msgOff);
+        RAISE(msg);
     }
 
     // CALL(funcIdx:u16, argBaseOff:u32, retOff:u32)：原生多函数调用
@@ -521,6 +588,7 @@ static void execute(Thread& t) {
         if (t.frames.size() <= t.frameFloor) { t.state.store(1); t.exitCode = 0; goto L_END; }
         const Frame f = t.frames.back();
         t.frames.pop_back();
+        while (!t.handlers.empty() && t.handlers.back().frameDepth > t.frames.size()) t.handlers.pop_back();
         p = f.retP;
         t.stackPtr = f.stackPtr;
         t.scopeDepth = f.scopeDepth;
@@ -714,16 +782,17 @@ static void execute(Thread& t) {
     L_DIV: { // td.sign 在这里真正生效：int8_t 走有符号除法，uint8_t 走无符号
         const uint8_t td = p[1];
         p += 2;
+        bool divZero = false;
         bool ok = withIntType(td, [&]<typename T>() {
             T b = popT<T>(t), a = popT<T>(t), r = 0;
-            if (b != 0) {
-                if constexpr (std::is_signed_v<T>) {
-                    if (a == std::numeric_limits<T>::min() && b == static_cast<T>(-1)) r = a;
-                    else r = static_cast<T>(a / b);
-                } else r = static_cast<T>(a / b);
-            }
+            if (b == 0) { divZero = true; return; }
+            if constexpr (std::is_signed_v<T>) {
+                if (a == std::numeric_limits<T>::min() && b == static_cast<T>(-1)) r = a;
+                else r = static_cast<T>(a / b);
+            } else r = static_cast<T>(a / b);
             pushT<T>(t, r);
         });
+        if (divZero) RAISE("integer division by zero");
         if (!ok) ok = withFpType(td, [&]<typename T>() { T b = popT<T>(t), a = popT<T>(t); pushT<T>(t, static_cast<T>(a / b)); });
         if (!ok) goto L_TRAP;
         DISPATCH;
@@ -731,16 +800,17 @@ static void execute(Thread& t) {
     L_REM: {
         const uint8_t td = p[1];
         p += 2;
+        bool divZero = false;
         bool ok = withIntType(td, [&]<typename T>() {
             T b = popT<T>(t), a = popT<T>(t), r = 0;
-            if (b != 0) {
-                if constexpr (std::is_signed_v<T>) {
-                    if (a == std::numeric_limits<T>::min() && b == static_cast<T>(-1)) r = 0;
-                    else r = static_cast<T>(a % b);
-                } else r = static_cast<T>(a % b);
-            }
+            if (b == 0) { divZero = true; return; }
+            if constexpr (std::is_signed_v<T>) {
+                if (a == std::numeric_limits<T>::min() && b == static_cast<T>(-1)) r = 0;
+                else r = static_cast<T>(a % b);
+            } else r = static_cast<T>(a % b);
             pushT<T>(t, r);
         });
+        if (divZero) RAISE("integer remainder by zero");
         if (!ok) goto L_TRAP;
         DISPATCH;
     }
@@ -938,7 +1008,14 @@ static void execute(Thread& t) {
         const uint8_t idx = p[1];
         const uint32_t argOff = rdLE<uint32_t>(p + 2);
         const uint32_t retOff = rdLE<uint32_t>(p + 6);
-        if (externFn[idx].cif == nullptr) goto L_TRAP;
+        // 库没解析出来时**抛异常**（可被 try/catch 捕获），而不是直接 trap
+        if (externFn[idx].cif == nullptr || externFn[idx].fn == nullptr) {
+            char mbuf[192];
+            std::snprintf(mbuf, sizeof mbuf, "外部函数 #%u 不可用：%s", unsigned(idx),
+                          externFn[idx].cif ? "所需库未能解析（本平台无匹配构建，下载也失败）"
+                                            : "宿主没有注册它的签名");
+            RAISE(mbuf);
+        }
         const ffi_cif* cif = externFn[idx].cif;
         void* avalue[64];
         uint8_t* ap = SLOT(argOff);
@@ -960,7 +1037,11 @@ static void execute(Thread& t) {
         const uint32_t argOff = rdLE<uint32_t>(p + 5);
         const uint32_t retOff = rdLE<uint32_t>(p + 9);
         const uint8_t idx = static_cast<uint8_t>(loadRaw(SLOT(idxOff), 8) & 0xFF);
-        if (externFn[idx].cif == nullptr) goto L_TRAP;
+        if (externFn[idx].cif == nullptr || externFn[idx].fn == nullptr) {
+            char mbuf[192];
+            std::snprintf(mbuf, sizeof mbuf, "动态注册函数 #%u 不可用（未注册或库未解析）", unsigned(idx));
+            RAISE(mbuf);
+        }
         const ffi_cif* cif = externFn[idx].cif;
         void* avalue[64];
         uint8_t* ap = SLOT(argOff);

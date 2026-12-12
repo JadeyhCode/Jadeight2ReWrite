@@ -4,7 +4,7 @@ project(Jadeight2ReWrite CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# ISA v3 说明见 isa.hpp：类型宽度/符号降级为参数，opcode 178 → 68，
+# ISA v3 说明见 isa.hpp：类型宽度/符号降级为参数，opcode 178 → 68（含异常三件套共 71），
 # 原生多函数（save 函数目录 + 每线程帧栈）、原生线程（std::thread）、
 # 原生进程（fork + MAP_SHARED）。
 find_package(PkgConfig REQUIRED)

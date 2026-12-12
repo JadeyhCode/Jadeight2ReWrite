@@ -93,7 +93,7 @@ struct Enc {
     }
 
     // ---- 通用指令 ----
-    void movRR(int dst, int src) { rex(true, dst, 0, src); db(0x89); modrm(3, src, dst); }
+    void movRR(int dst, int src) { rex(true, src, 0, dst); db(0x89); modrm(3, src, dst); }
     void movRI(int r, uint64_t imm) { rex(true, 0, 0, r); db(uint8_t(0xB8 | (r & 7))); dq(imm); }
     void aluRR(uint8_t op, int dst, int src) { rex(true, src, 0, dst); db(op); modrm(3, src, dst); }
     void aluRI8(uint8_t ext, int dst, int8_t imm) { rex(true, 0, 0, dst); db(0x83); modrm(3, ext, dst); db(uint8_t(imm)); }
@@ -322,8 +322,14 @@ inline void jitCallNativeImpl(Thread* t, uint32_t reg, uint32_t argOff, uint32_t
 
 // CALL / CALL_IND：压 VM 帧 → 调被调函数的 JIT 版本（没有就回退解释器）→ 弹帧还原
 void jitCallImpl(Thread* t, uint32_t idx, uint32_t argOff, uint32_t retOff);
+
 void jitCallIndImpl(Thread* t, uint32_t reg, uint32_t argOff, uint32_t retOff);
 } // extern "C"
+
+// ---- 寄存器分配层（jitreg.hpp）：必须在 extern "C" 之外包含（它有 STL/模板） ----
+static inline void emitPrologue(jitx::Enc& e, JitFn* table);
+static inline void emitEpilogue(jitx::Enc& e);
+#include "jitreg.hpp"
 
 // ============================================================================
 // Jit：按函数编译 + 缓存 + 运行
@@ -1166,6 +1172,16 @@ inline bool Jit::compile(const uint8_t* fnStart, uint32_t fnSize, std::vector<ui
     using namespace jitx;
     if (!fnStart || fnSize == 0) return false;
     const uint8_t* fnEnd = fnStart + fnSize;
+    // 寄存器分配层（块内值缓存 + 直接发射）：覆盖不到就回退到下面的模板 JIT。
+    // 用 JADEIGHT_REGJIT 开关是为了保留 A/B 对照。
+    if (std::getenv("JADEIGHT_REGJIT")) {
+        std::vector<uint8_t> rc;
+        if (jitreg::compileFn(vm_, fnStart, fnSize, rc)) {
+            out = std::move(rc);
+            blockOff.clear();          // 不用序号表：跳转全是 rel32
+            return true;
+        }
+    }
 
     // 编译 = 纯拼接：
     //   · 每条指令编译成一块，按顺序首尾相接 —— 所以顺序执行根本不用跳转指令，

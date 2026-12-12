@@ -10,7 +10,8 @@
 //      因此「合并」不是把两条指令硬塞成一条，而是：合并编码，按需读取参数。
 //   3. 把省下来的 opcode 空间用于**原生的函数 / 线程 / 进程**支持。
 //
-// 结果：178 → 68 条 opcode（其中 10 条是新增的线程/进程指令；
+// 结果：178 → 68 条 opcode，再加上异常三件套 TRY_BEGIN/THROW/TRY_END，现为 71 条
+//       （其中 10 条是新增的线程/进程指令；
 //       纯类型展开部分 178 → 58，压缩 67%）。
 //
 // 编码约定（与 Jadeight2 的有意差异）：
@@ -90,6 +91,9 @@ enum Op : uint8_t {
     OP_CALL_IND    = 0x06, // reg u8, u32 argBaseOff, u32 retOff —— 目标取寄存器里的绝对地址
     OP_RET         = 0x07, // 弹帧返回；根帧 RET = 线程结束
     OP_JMP_IND     = 0x08, // 弹 u64 绝对地址（FUNC_ADDR 压入）→ 跳转
+    OP_TRY_BEGIN   = 0x09, // u32 label（函数相对）：压一个异常处理帧，出错时跳到这里
+    OP_THROW       = 0x0A, // u32 msgOff（函数相对）：抛出错误，消息是码流里 NUL 结尾的串
+    OP_TRY_END     = 0x0B, // 弹掉最内层异常处理帧（try 正常结束）
 
     // ---- 0x10 栈 / 作用域 ----
     OP_STACK_INIT  = 0x10, // u32 size, u32 scopeSize
@@ -190,6 +194,8 @@ enum CmpSub : uint8_t { CMP_LT = 0, CMP_LE = 1, CMP_EQ = 2, CMP_NE = 3, CMP_GT =
         case OP_TRAP: return "TRAP";           case OP_NOP: return "NOP";
         case OP_HALT: return "HALT";           case OP_JMP: return "JMP";
         case OP_BRANCH: return "BRANCH";
+        case OP_TRY_BEGIN: return "TRY_BEGIN"; case OP_THROW: return "THROW";
+        case OP_TRY_END: return "TRY_END";
         case OP_CALL: return "CALL";           case OP_CALL_IND: return "CALL_IND";
         case OP_RET: return "RET";             case OP_JMP_IND: return "JMP_IND";
         case OP_STACK_INIT: return "STACK_INIT"; case OP_SCOPE_PUSH: return "SCOPE_PUSH";
@@ -286,10 +292,11 @@ template <class F>
     switch (op) {
         case OP_TRAP: case OP_NOP: case OP_HALT: case OP_RET: case OP_JMP_IND:
         case OP_SCOPE_PUSH: case OP_SCOPE_POP: case OP_GET_ADDRS: case OP_GET_SYSTEM:
-        case OP_THREAD_EXIT: case OP_THREAD_YIELD: case OP_PROC_EXIT:
+        case OP_THREAD_EXIT: case OP_THREAD_YIELD: case OP_PROC_EXIT: case OP_TRY_END:
             return 1;
         case OP_JMP: case OP_BRANCH: case OP_STACK_MOVE: case OP_DEL_HEAP:
         case OP_FREE_ARRAY: case OP_THREAD_JOIN: case OP_THREAD_SELF: case OP_PROC_SELF:
+        case OP_TRY_BEGIN: case OP_THROW:
             return 5;
         case OP_LEA:
             return 6;   // u8 mode + u32 off
@@ -372,6 +379,9 @@ public:
     Asm& trap() { return op(OP_TRAP); }
     Asm& jmpLabel(uint32_t label) { op(OP_JMP); return u32(label); }
     Asm& branchLabel(uint32_t label) { op(OP_BRANCH); return u32(label); }
+    Asm& tryBegin(uint32_t label) { op(OP_TRY_BEGIN); return u32(label); }
+    Asm& throwOp(uint32_t msgOff) { op(OP_THROW); return u32(msgOff); }
+    Asm& tryEnd() { return op(OP_TRY_END); }
     Asm& call(uint16_t fn, uint32_t argOff, uint32_t retOff) { op(OP_CALL); u16(fn); u32(argOff); return u32(retOff); }
     Asm& callInd(uint8_t reg, uint32_t argOff, uint32_t retOff) { op(OP_CALL_IND); u8(reg); u32(argOff); return u32(retOff); }
     Asm& stackInit(uint32_t size, uint32_t scopeSize) { op(OP_STACK_INIT); u32(size); return u32(scopeSize); }
@@ -436,6 +446,7 @@ public:
         case OP_PUSH_IMM: return 2;  // + tdBytes
         case OP_JMP: case OP_BRANCH: case OP_STACK_MOVE: case OP_DEL_HEAP:
         case OP_FREE_ARRAY: case OP_THREAD_JOIN: case OP_THREAD_SELF: case OP_PROC_SELF:
+        case OP_TRY_BEGIN: case OP_THROW:
             return 5;
         case OP_LEA: return 6;              // u8 mode + u32 off
         case OP_PROC_SPAWN: return 7;       // u16 funcIdx + u32 argOff
