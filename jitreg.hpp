@@ -129,8 +129,11 @@ private:
                    int a = -1, b = -1, home = -1; uint64_t imm = 0; int reg = -1; int last = -1; };
     enum { IR_CONST = 1, IR_LOAD, IR_BIN, IR_CMP, IR_ALIAS, IR_NOT };
     bool compileBlock(size_t startK);
+    bool compileLoop(size_t startK);
     size_t irNextK_ = 0;
     int branchCond_ = -1;
+    int loopExitTarget_ = -1;
+    int loopHomeReg_[16 + 4096] = {};   // home → 固定物理寄存器（循环级常驻）
     std::map<int, int> homeVal_;
     std::vector<IrVal> vals_;
     std::vector<int> st_;
@@ -798,6 +801,336 @@ bool Compiler::deadAfter(int id, uint32_t at) {
 // ---------------- 块级 SSA IR ----------------
 // 把一段直筒字节码的「栈值」变成 SSA 值：PUSH/POP 只是改名，重复 LOAD 复用同一值，
 // 然后线性扫描分配物理寄存器并发射。不支持的块返回 false，回退逐条发射路径。
+
+// ---------------- 循环级 IR：头+体整体编译，局部变量跨回边常驻寄存器 ----------------
+bool Compiler::compileLoop(size_t startK) {
+    const uint32_t hdrOff = offs_[startK];
+    auto bail = [&](const char* why) { if (std::getenv("JADEIGHT_IR_DEBUG")) std::fprintf(stderr, "[loop] off=%u bail: %s\n", hdrOff, why); return false; };
+    size_t hdrEnd = startK;
+    while (hdrEnd < offs_.size()) {
+        const uint8_t op = fn_[offs_[hdrEnd]];
+        if (op == OP_BRANCH) break;
+        if (op == OP_JMP || op == OP_RET || op == OP_HALT || op == OP_CALL) return bail("L1");
+        ++hdrEnd;
+    }
+    if (hdrEnd >= offs_.size() || fn_[offs_[hdrEnd]] != OP_BRANCH) return bail("L2");
+    const size_t exitK = hdrEnd + 1;
+    if (exitK >= offs_.size() || fn_[offs_[exitK]] != OP_JMP) return bail("L3");
+    const uint32_t exitTarget = rd32(fn_ + offs_[exitK] + 1);
+    const size_t bodyStart = exitK + 1;
+    size_t backK = bodyStart;
+    for (; backK < offs_.size(); ++backK) {
+        const uint32_t off = offs_[backK];
+        const uint8_t op = fn_[off];
+        if (op == OP_JMP) {
+            if (rd32(fn_ + off + 1) != hdrOff) return bail("L4");
+            break;
+        }
+        if (op == OP_BRANCH || op == OP_RET || op == OP_HALT || op == OP_CALL) return bail("L5");
+        if (backK != bodyStart && jmpTargets_.count(off) && off != hdrOff) return bail("body-target");
+    }
+    if (backK >= offs_.size()) return bail("L6");
+    const size_t endK = backK;
+
+    // home 收集（含宽度）
+    std::set<int> homes;
+    std::map<int, int> homeW;
+    auto noteW = [&](int h, int w) -> bool {
+        auto it = homeW.find(h);
+        if (it == homeW.end()) { homeW[h] = w; return true; }
+        return it->second == w;   // 宽度不一致：这个循环不处理
+    };
+    for (size_t k = startK; k <= endK; ++k) {
+        const uint8_t* p = fn_ + offs_[k];
+        const long sp = spAt_.count(offs_[k]) ? spAt_[offs_[k]] : 0;
+        auto slot = [&](long q) { if (q >= 0 && q < 4096) homes.insert(static_cast<int>(16 + q)); };
+        auto reg = [&](uint8_t r) { if (r < 16) homes.insert(r); };
+        switch (p[0]) {
+            // 表达式栈槽在 IR 里是 SSA 临时值，不算 home；只有 VM 寄存器和局部槽是 home
+            case OP_PUSH_REG: reg(p[2]); break;
+            case OP_PUSH_IMM: break;
+            case OP_POP_REG: reg(p[2]); break;
+            case OP_LOAD: case OP_STORE:
+                reg(p[2]);
+                if (p[3] == 0 && !scAt_[offs_[k]].empty() && scAt_[offs_[k]].back() == 0) {
+                    slot(rd32(p + 4));
+                    if (!noteW(16 + static_cast<int>(rd32(p + 4)), tdBytes(p[1]))) return bail("L7");
+                }
+                break;
+            case OP_MOV: reg(p[1]); reg(p[2]); break;
+            case OP_MOVI: reg(p[2]); break;
+            default: break;
+        }
+    }
+    if (homes.size() > 6) return bail("L8");
+    std::fill(std::begin(loopHomeReg_), std::end(loopHomeReg_), -1);
+    int poolIdx = 0;
+    std::set<int> reserved;
+    for (int h : homes) { const int r = kPool[static_cast<size_t>(poolIdx++)]; loopHomeReg_[h] = r; reserved.insert(r); }
+    auto homeWidth = [&](int h) { auto it = homeW.find(h); return it == homeW.end() ? 8 : it->second; };
+    auto alloc = [&](const std::set<int>& used) -> int {
+        for (int c : kPool) if (!reserved.count(c) && !used.count(c)) return c;
+        return -1;
+    };
+
+    std::vector<IrVal> vals;
+    std::vector<int> want;          // 值的 dst 是否固定在某个 home 寄存器
+    std::vector<int> st;
+    std::map<int, int> cur;
+    auto addVal = [&](const IrVal& v, int wantHome) { vals.push_back(v); want.push_back(wantHome); return static_cast<int>(vals.size() - 1); };
+    auto homeVal = [&](int h) -> int {
+        auto it = cur.find(h);
+        if (it != cur.end()) return it->second;
+        IrVal v{}; v.kind = IR_ALIAS; v.td = TD_U64; v.home = h;
+        const int id = addVal(v, h);
+        cur[h] = id;
+        return id;
+    };
+    bool ok = true;
+    auto process = [&](size_t k) -> bool {
+        const uint8_t* p = fn_ + offs_[k];
+        const long sp = spAt_[offs_[k]];
+        switch (p[0]) {
+            case OP_MOVI: {
+                const uint8_t td = p[1], r = p[2], w = tdBytes(td);
+                if (tdFloat(td)) return bail("L9");
+                uint64_t v = 0; std::memcpy(&v, p + 3, w);
+                if (tdSigned(td) && w < 8) v = signExtend(v, w);
+                IrVal x{}; x.kind = IR_CONST; x.td = td; x.imm = v;
+                const int id = addVal(x, r < 16 ? r : -1);
+                cur[r] = id;
+                break;
+            }
+            case OP_MOV: {
+                auto it = cur.find(p[2]);
+                if (it == cur.end()) return bail("L10");
+                cur[p[1]] = it->second;
+                break;
+            }
+            case OP_LOAD: {
+                const uint8_t td = p[1], r = p[2];
+                if (p[3] != 0 || tdFloat(td)) return bail("L11");
+                const auto& sc = scAt_[offs_[k]];
+                if (!sc.empty() && sc.back() != 0) return bail("L12");
+                const int h = 16 + static_cast<int>(rd32(p + 4));
+                const int id = homeVal(h);
+                IrVal& src = vals[static_cast<size_t>(id)];
+                if (src.td != td && src.kind != IR_ALIAS) return bail("L13");
+                cur[r] = id;
+                break;
+            }
+            case OP_STORE: {
+                const uint8_t td = p[1], r = p[2];
+                if (p[3] != 0 || tdFloat(td)) return bail("L14");
+                const auto& sc = scAt_[offs_[k]];
+                if (!sc.empty() && sc.back() != 0) return bail("L15");
+                auto it = cur.find(r);
+                if (it == cur.end()) return bail("L16");
+                const int id = it->second;
+                if (vals[static_cast<size_t>(id)].kind != IR_ALIAS && vals[static_cast<size_t>(id)].td != td) return bail("L17");
+                want[static_cast<size_t>(id)] = 16 + static_cast<int>(rd32(p + 4));
+                cur[16 + static_cast<int>(rd32(p + 4))] = id;
+                break;
+            }
+            case OP_PUSH_REG: {
+                auto it = cur.find(p[2]);
+                if (it == cur.end()) return bail("L18");
+                st.push_back(it->second);
+                break;
+            }
+            case OP_PUSH_IMM: {
+                const uint8_t td = p[1], w = tdBytes(td);
+                if (tdFloat(td)) return bail("L19");
+                uint64_t v = 0; std::memcpy(&v, p + 2, w);
+                if (tdSigned(td) && w < 8) v = signExtend(v, w);
+                IrVal x{}; x.kind = IR_CONST; x.td = td; x.imm = v;
+                st.push_back(addVal(x, -1));
+                break;
+            }
+            case OP_POP_REG: {
+                if (st.empty()) return bail("L20");
+                const int id = st.back(); st.pop_back();
+                if (p[2] < 16) want[static_cast<size_t>(id)] = p[2];
+                cur[p[2]] = id;
+                break;
+            }
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR:
+            case OP_SHL: case OP_SHR: case OP_CMP: {
+                const bool isCmp = (p[0] == OP_CMP);
+                const uint8_t td = p[isCmp ? 2 : 1];
+                if (tdFloat(td) || st.size() < 2) return bail("L21");
+                const int b = st.back(); st.pop_back();
+                const int a = st.back(); st.pop_back();
+                auto tdOk = [&](int id) { return vals[static_cast<size_t>(id)].kind == IR_ALIAS || vals[static_cast<size_t>(id)].td == td; };
+                if (!tdOk(a) || !tdOk(b)) return bail("L22");
+                IrVal v{};
+                v.kind = isCmp ? IR_CMP : IR_BIN;
+                v.td = isCmp ? TD_U8 : td;
+                v.op = isCmp ? 0 : p[0];
+                v.sub = isCmp ? p[1] : 0;
+                v.imm = isCmp ? td : 0;
+                v.a = a; v.b = b;
+                st.push_back(addVal(v, -1));
+                break;
+            }
+            case OP_NOT: {
+                const uint8_t td = p[1];
+                if (tdFloat(td) || st.empty()) return bail("L23");
+                const int a = st.back(); st.pop_back();
+                if (vals[static_cast<size_t>(a)].kind != IR_ALIAS && vals[static_cast<size_t>(a)].td != td) return bail("L24");
+                IrVal v{}; v.kind = IR_NOT; v.td = td; v.a = a;
+                st.push_back(addVal(v, -1));
+                break;
+            }
+            case OP_BRANCH: {
+                if (st.empty()) return bail("L25");
+                branchCond_ = st.back(); st.pop_back();
+                break;
+            }
+            default: return bail("L26");
+        }
+        (void)sp;
+        return true;
+    };
+    for (size_t k = startK; k < exitK; ++k) if (!process(k)) return bail("L27");
+    const int cond = branchCond_;
+    if (cond < 0 || !st.empty()) return bail("L28");
+    const size_t hdrCount = vals.size();
+    for (size_t k = bodyStart; k < endK; ++k) if (!process(k)) return bail("L29");
+    if (!st.empty()) return bail("L30");
+
+    // 活跃期：操作数的最后使用点（临时寄存器只在区间内占用）
+    std::vector<int> last(vals.size(), -1);
+    for (size_t i = 0; i < vals.size(); ++i) {
+        auto use = [&](int id) { if (id >= 0) last[static_cast<size_t>(id)] = static_cast<int>(i); };
+        use(vals[i].a); use(vals[i].b);
+    }
+    if (cond >= 0) last[static_cast<size_t>(cond)] = static_cast<int>(vals.size());
+    // 分配：固定 home 的值用 home 寄存器，其余用临时（按活跃期回收）
+    std::vector<int> regOf(vals.size(), -1);
+    std::set<int> used;
+    for (size_t i = 0; i < vals.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (regOf[j] < 0 || last[j] >= static_cast<int>(i)) continue;
+            bool shared = false;
+            for (size_t k2 = 0; k2 < i; ++k2)
+                if (k2 != j && regOf[k2] == regOf[j] && last[k2] >= static_cast<int>(i)) { shared = true; break; }
+            if (!shared && !reserved.count(regOf[j])) used.erase(regOf[j]);
+        }
+        if (want[i] >= 0 && loopHomeReg_[want[i]] >= 0) {
+            regOf[i] = loopHomeReg_[want[i]];
+            continue;
+        }
+        const int r = alloc(used);
+        if (r < 0) return bail("L31");
+        regOf[i] = r;
+        used.insert(r);
+    }
+    // 发射
+    auto emitVals = [&](size_t from, size_t to) -> bool {
+        for (size_t i = from; i < to; ++i) {
+            IrVal& v = vals[i];
+            const int dst = regOf[i];
+            switch (v.kind) {
+                case IR_ALIAS: break;
+                case IR_CONST: {
+                    const int w = tdBytes(v.td);
+                    if (w == 4 && !tdSigned(v.td)) e_.movRI32(dst, static_cast<uint32_t>(v.imm));
+                    else { e_.movRI(dst, v.imm); normalize(e_, dst, w, tdSigned(v.td)); }
+                    break;
+                }
+                case IR_BIN: {
+                    const int w = tdBytes(v.td);
+                    const bool sgn = tdSigned(v.td);
+                    const bool u32 = (w == 4 && !sgn);
+                    const int ar = regOf[static_cast<size_t>(v.a)], br = regOf[static_cast<size_t>(v.b)];
+                    const bool bConst = (vals[static_cast<size_t>(v.b)].kind == IR_CONST);
+                    if (v.op == OP_ADD && bConst && vals[static_cast<size_t>(v.b)].imm == 1) { e_.incR(ar); break; }
+                    if (v.op == OP_SHL || v.op == OP_SHR) {
+                        if (bConst) {
+                            const uint8_t ext = (v.op == OP_SHL) ? 4 : (sgn ? 7 : 5);
+                            e_.rex(w == 8, 0, 0, ar); e_.db(0xC1); e_.modrm(3, ext, ar);
+                            e_.db(static_cast<uint8_t>(vals[static_cast<size_t>(v.b)].imm & 0xFF));
+                        } else {
+                            if (br != RCX) e_.movRR(RCX, br);
+                            e_.shiftCL(v.op == OP_SHL ? 4 : (sgn ? 7 : 5), ar);
+                        }
+                        break;
+                    }
+                    const uint8_t opc = v.op == OP_ADD ? 0x01 : v.op == OP_SUB ? 0x29 : v.op == OP_AND ? 0x21 : v.op == OP_OR ? 0x09 : 0x31;
+                    if (v.op == OP_MUL) u32 ? e_.imulRR32(ar, br) : e_.imulRR(ar, br);
+                    else u32 ? e_.aluRR32(opc, ar, br) : e_.aluRR(opc, ar, br);
+                    if (!u32) normalize(e_, ar, w, sgn);
+                    break;
+                }
+                case IR_CMP: {
+                    const int ar = regOf[static_cast<size_t>(v.a)], br = regOf[static_cast<size_t>(v.b)];
+                    const bool sgn = tdSigned(static_cast<uint8_t>(v.imm));
+                    if (tdBytes(static_cast<uint8_t>(v.imm)) == 8) e_.aluRR(0x39, ar, br); else e_.aluRR32(0x39, ar, br);
+                    uint8_t cc = 0x4;
+                    switch (v.sub) {
+                        case CMP_LT: cc = sgn ? 0xC : 0x2; break;
+                        case CMP_LE: cc = sgn ? 0xE : 0x6; break;
+                        case CMP_EQ: cc = 0x4; break;
+                        case CMP_NE: cc = 0x5; break;
+                        case CMP_GT: cc = sgn ? 0xF : 0x7; break;
+                        case CMP_GE: cc = sgn ? 0xD : 0x3; break;
+                        default: return bail("L32");
+                    }
+                    e_.setcc(cc, dst);
+                    e_.movzxRR(dst, dst);
+                    break;
+                }
+                case IR_NOT: {
+                    const int ar = regOf[static_cast<size_t>(v.a)];
+                    if (ar != dst) e_.movRR(dst, ar);
+                    e_.unaryF7(2, dst);
+                    normalize(e_, dst, tdBytes(v.td), tdSigned(v.td));
+                    break;
+                }
+                default: return bail("L33");
+            }
+        }
+        return true;
+    };
+
+    // 入口装 home
+    for (int h : homes) {
+        const int r = loopHomeReg_[h];
+        if (h < 16) e_.memRBX(0x8B, r, jito::T_REGS + h * 8, true);
+        else loadSlot(e_, r, h - 16, homeWidth(h), false);
+    }
+    const int top = static_cast<int>(e_.n());
+    if (!emitVals(0, hdrCount)) return bail("L34");
+    const int cr = regOf[static_cast<size_t>(cond)];
+    e_.db(0x85); e_.modrm(3, cr, cr);
+    e_.db(0x0F); e_.db(0x85);
+    const size_t jneOperand = e_.n();
+    e_.dd(0);
+    // 退出：存回 home 并跳到 exitTarget
+    for (int h : homes) {
+        const int r = loopHomeReg_[h];
+        if (h < 16) e_.memRBX(0x89, r, jito::T_REGS + h * 8, true);
+        else storeSlot(e_, r, h - 16, homeWidth(h));
+    }
+    e_.jmp(0);
+    fixJump(exitTarget);
+    const int bodyLabel = static_cast<int>(e_.n());
+    {
+        const int32_t rel = bodyLabel - static_cast<int32_t>(jneOperand + 4);
+        std::memcpy(e_.v.data() + jneOperand, &rel, 4);
+    }
+    if (!emitVals(hdrCount, vals.size())) return bail("L35");
+    const int jmpStart = static_cast<int>(e_.n());
+    e_.jmp(0);
+    {
+        const int32_t rel = top - (jmpStart + 5);
+        std::memcpy(e_.v.data() + jmpStart + 1, &rel, 4);
+    }
+    irNextK_ = endK + 1;   // 跳过回边 JMP
+    return true;
+}
+
 bool Compiler::compileBlock(size_t startK) {
     const uint32_t startOff = offs_[startK];
     // 1) 块边界：到下一个跳转目标或终止指令为止
@@ -1093,6 +1426,9 @@ bool Compiler::compileBlock(size_t startK) {
     if (termOp == OP_BRANCH) {
         if (branchCond_ < 0 || regOf[static_cast<size_t>(branchCond_)] < 0) return false;
         const int cr = regOf[static_cast<size_t>(branchCond_)];
+        if (std::getenv("JADEIGHT_IR_DEBUG"))
+            std::fprintf(stderr, "[block] cond=%d reg=%d nvals=%zu last=%d\n",
+                         branchCond_, cr, vals_.size(), vals_[static_cast<size_t>(branchCond_)].last);
         e_.db(0x85); e_.modrm(3, cr, cr);
         e_.db(0x0F); e_.db(0x85); e_.dd(0);
         fixJump(rd32(fn_ + offs_[endK - 1] + 1));
@@ -1158,6 +1494,8 @@ bool Compiler::run(std::vector<uint8_t>& out) {
             label(off);
         }
         if (!std::getenv("JADEIGHT_NO_IRJIT") && (k == 0 || targets.count(off))) {
+            branchCond_ = -1;
+            if (std::getenv("JADEIGHT_LOOPJIT") && compileLoop(k)) { k = irNextK_ - 1; continue; }
             branchCond_ = -1;
             if (compileBlock(k)) { k = irNextK_ - 1; continue; }
         }
