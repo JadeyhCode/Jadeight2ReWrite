@@ -213,6 +213,7 @@ private:
 struct VM;
 struct Process;
 struct Thread;
+bool gTracePc = false;   // J8_TRACE_PC=1：逐条打印 PC/opcode（诊断用）
 class Jit; // jit.hpp
 
 struct Frame {
@@ -500,7 +501,12 @@ static void execute(Thread& t) {
         tblInit.store(true, std::memory_order_release);
     }
 
-#define DISPATCH do { goto *tbl[*p]; } while (0)
+#define DISPATCH do { \
+    if (__builtin_expect(gTracePc, 0)) { \
+        std::fprintf(stderr, "[pc] off=%lld op=%u fnBase=%u\n", \
+                     (long long)(p - base), unsigned(*p), unsigned(t.fnBase)); \
+    } \
+    goto *tbl[*p]; } while (0)
 #define NEXT(n)  do { p += (n); DISPATCH; } while (0)
 #define SCOPE_BASE (t.scopeBase())
 #define SLOT(off)  (t.stack + SCOPE_BASE + (off))
@@ -641,6 +647,7 @@ static void execute(Thread& t) {
         const uint8_t r = p[2] & 0x0F;
         const uint8_t mode = p[3];
         const uint32_t off = rdLE<uint32_t>(p + 4);
+        if (gTracePc) std::fprintf(stderr, "  [load] off=%u mode=%u sb=%llu\n", off, unsigned(mode), (unsigned long long)SCOPE_BASE);
         if (!tdValid(td)) goto L_TRAP;
         const uint8_t* addr = (mode == 0) ? SLOT(off)
                                           : reinterpret_cast<const uint8_t*>(loadRaw(SLOT(off), 8));
@@ -2047,6 +2054,7 @@ static void testInstrLenTables() {
 }
 
 int main() {
+    gTracePc = std::getenv("J8_TRACE_PC") != nullptr;
     std::printf("=== Jadeight2ReWrite — 合并式指令集 ISA v3 自测 ===\n\n");
     testMergedTypes();
     std::printf("\n");
