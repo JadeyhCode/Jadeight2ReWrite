@@ -120,6 +120,7 @@ private:
     Enc e_;
     std::map<uint32_t, long> spAt_;
     std::map<uint32_t, std::vector<long>> scAt_;
+    std::set<long> cacheableSlot_;   // 可以进寄存器缓存的帧槽（不取地址/不当指针/不进 MEMCPY）
     std::vector<uint32_t> offs_;
     std::map<uint32_t, uint32_t> idxOf_;
     std::map<uint32_t, size_t> labelPos_;
@@ -359,6 +360,31 @@ bool Compiler::analyze() {
             if (!push(next, sp, sc)) return false;
         }
     }
+    // 帧槽缓存资格：sb==0 的 LOAD/STORE 槽，且不被 LEA 取地址、不当 mode1 指针、不进 MEMCPY
+    {
+        std::set<long> banned;
+        for (uint32_t off : offs_) {
+            const uint8_t* p = fn_ + off;
+            const auto& sc = scAt_[off];
+            if ((sc.empty() ? 0 : sc.back()) != 0) continue;
+            if (p[0] == OP_LEA && p[1] == 0) banned.insert(static_cast<long>(rd32(p + 2)));
+            if ((p[0] == OP_LOAD || p[0] == OP_STORE) && p[3] == 1) banned.insert(static_cast<long>(rd32(p + 4)));
+            if (p[0] == OP_MEMCPY) {
+                banned.insert(static_cast<long>(uint64_t(rd32(p + 2)) | (uint64_t(rd32(p + 6)) << 32)));
+                banned.insert(static_cast<long>(uint64_t(rd32(p + 11)) | (uint64_t(rd32(p + 15)) << 32)));
+            }
+        }
+        cacheableSlot_.clear();
+        for (uint32_t off : offs_) {
+            const uint8_t* p = fn_ + off;
+            if (p[0] != OP_LOAD && p[0] != OP_STORE) continue;
+            if (p[3] != 0) continue;
+            const auto& sc = scAt_[off];
+            if ((sc.empty() ? 0 : sc.back()) != 0) continue;
+            const long sl = static_cast<long>(rd32(p + 4));
+            if (!banned.count(sl)) cacheableSlot_.insert(sl);
+        }
+    }
     return true;
 }
 
@@ -370,10 +396,12 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
         case OP_NOP: return true;
         case OP_HALT:
             flush(sp);
+            spillAll();
             callHelper(reinterpret_cast<void*>(+[](Thread* t) { t->state.store(1); }), {}, sp, false);
             emitEpilogue(e_);
             return true;
         case OP_RET:
+            spillAll();   // 返回值/帧槽写回内存（调用者要读）
             emitEpilogue(e_);
             return true;
         case OP_STACK_INIT:
@@ -418,11 +446,12 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
         }
         case OP_PUSH_REG: {
             const uint8_t td = p[1], w = tdBytes(td), r = p[2];
+            const int dstId = 16 + static_cast<int>(sp);
             const int v = read(r, 8, false);
             if (v < 0) return false;
-            write(16 + static_cast<int>(sp), w, v, tdSigned(td));
+            write(dstId, w, v, tdSigned(td));
             auto it = regConst_.find(r);
-            if (it != regConst_.end()) slotConst_[16 + static_cast<int>(sp)] = it->second;
+            if (it != regConst_.end()) slotConst_[dstId] = it->second;
             return true;
         }
         case OP_PUSH_IMM: {
@@ -440,7 +469,8 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
         }
         case OP_POP_REG: {
             const uint8_t td = p[1], w = tdBytes(td), r = p[2];
-            const int v = read(16 + static_cast<int>(sp - w), w, tdSigned(td));
+            const int slotId = 16 + static_cast<int>(sp - w);
+            const int v = read(slotId, w, tdSigned(td));
             if (v < 0) return false;
             write(r, 8, v, false);
             return true;
@@ -449,12 +479,31 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             const uint8_t td = p[1], w = tdBytes(td), r = p[2];
             const uint8_t mode = p[3];
             const long off = static_cast<long>(rd32(p + 4));
+            if (mode == 0 && sb == 0 && cacheableSlot_.count(off)) {
+                // 帧槽也进寄存器缓存：命中就不再读内存
+                const int slotId = 16 + static_cast<int>(off);
+                const int v = read(slotId, w, tdSigned(td));
+                if (v < 0) return false;
+                write(r, 8, v, false);
+                auto it = slotConst_.find(slotId);
+                if (it != slotConst_.end()) regConst_[r] = it->second;
+                return true;
+            }
+            if (mode == 0) {
+                const int v = allocPhys(-1);
+                if (v < 0) return false;
+                loadSlotMem(e_, v, static_cast<int32_t>(off), w, tdSigned(td));
+                write(r, 8, v, false);
+                return true;
+            }
             const int v = allocPhys(-1);
             if (v < 0) return false;
-            if (mode == 0) loadSlotMem(e_, v, static_cast<int32_t>(off), w, tdSigned(td));
-            else {
+            {
                 const int pv = allocPhys(v);
                 if (pv < 0) return false;
+                // 指针槽可能已被缓存：先写回，保证按地址读到最新值
+                const int ci = find(16 + static_cast<int>(off));
+                if (ci >= 0) { spillHome(cache_[static_cast<size_t>(ci)]); cache_.erase(cache_.begin() + ci); }
                 loadSlotMem(e_, pv, static_cast<int32_t>(off), 8, false);
                 loadAt(e_, v, pv, w, tdSigned(td));
             }
@@ -467,10 +516,19 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             const long off = static_cast<long>(rd32(p + 4));
             const int v = read(r, 8, false);
             if (v < 0) return false;
-            if (mode == 0) storeSlotMem(e_, v, static_cast<int32_t>(off), w);
-            else {
+            if (mode == 0 && sb == 0 && cacheableSlot_.count(off)) {
+                write(16 + static_cast<int>(off), w, v, tdSigned(td));
+                return true;
+            }
+            if (mode == 0) {
+                storeSlotMem(e_, v, static_cast<int32_t>(off), w);
+                return true;
+            }
+            {
                 const int pv = allocPhys(v);
                 if (pv < 0) return false;
+                const int ci = find(16 + static_cast<int>(off));
+                if (ci >= 0) { spillHome(cache_[static_cast<size_t>(ci)]); cache_.erase(cache_.begin() + ci); }
                 loadSlotMem(e_, pv, static_cast<int32_t>(off), 8, false);
                 storeAt(e_, v, pv, w);
             }
@@ -479,6 +537,11 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
         case OP_LEA: {
             const uint8_t mode = p[1];
             const long off = static_cast<long>(rd32(p + 2));
+            if (mode == 0) {
+                // 取地址前把该槽的缓存值写回内存
+                const int ci = find(16 + static_cast<int>(off));
+                if (ci >= 0) { spillHome(cache_[static_cast<size_t>(ci)]); cache_.erase(cache_.begin() + ci); }
+            }
             const int v = allocPhys(-1);
             if (v < 0) return false;
             if (mode == 0) {
@@ -654,6 +717,7 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         const uint8_t op = fn_[off];
         if (op == OP_JMP || op == OP_BRANCH) targets.insert(rd32(fn_ + off + 1));
     }
+
     emitPrologue(e_, nullptr);
     e_.movRR(R11, R12);
     e_.aluRR(0x01, R11, R13);
