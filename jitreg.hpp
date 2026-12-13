@@ -127,7 +127,7 @@ private:
     // ---- 块级 SSA IR ----
     struct IrVal { uint8_t kind; uint8_t td; uint8_t op; uint8_t sub;
                    int a = -1, b = -1, home = -1; uint64_t imm = 0; int reg = -1; int last = -1; };
-    enum { IR_CONST = 1, IR_LOAD, IR_BIN, IR_CMP, IR_ALIAS };
+    enum { IR_CONST = 1, IR_LOAD, IR_BIN, IR_CMP, IR_ALIAS, IR_NOT };
     bool compileBlock(size_t startK);
     size_t irNextK_ = 0;
     int branchCond_ = -1;
@@ -914,7 +914,17 @@ bool Compiler::compileBlock(size_t startK) {
                 v.td = isCmp ? TD_U8 : td;
                 v.op = isCmp ? 0 : p[0];
                 v.sub = isCmp ? p[1] : 0;
+                v.imm = isCmp ? td : 0;   // 比较的操作数类型（有无符号）
                 v.a = a; v.b = b;
+                st_.push_back(addVal(v));
+                break;
+            }
+            case OP_NOT: {
+                const uint8_t td = p[1];
+                if (tdFloat(td) || st_.empty()) { ok = false; break; }
+                const int a = st_.back(); st_.pop_back();
+                if (vals_[static_cast<size_t>(a)].td != td) { ok = false; break; }
+                IrVal v{}; v.kind = IR_NOT; v.td = td; v.a = a;
                 st_.push_back(addVal(v));
                 break;
             }
@@ -949,6 +959,8 @@ bool Compiler::compileBlock(size_t startK) {
         auto& v = vals_[static_cast<size_t>(kv.second)];
         if (written.count(kv.first)) v.last = endIdx;
     }
+    // 分支条件用到块尾
+    if (branchCond_ >= 0 && branchCond_ < endIdx) vals_[static_cast<size_t>(branchCond_)].last = endIdx;
     // 4) 线性扫描分配并发射
     std::vector<int> regOf(vals_.size(), -1);
     std::vector<int> regOwner;
@@ -1030,19 +1042,29 @@ bool Compiler::compileBlock(size_t startK) {
                 const int ar = regOf[static_cast<size_t>(v.a)], br = regOf[static_cast<size_t>(v.b)];
                 // 操作数 TD 在构建时已校验一致；CMP 的 TD 存在 v.op? 用 U8 的结果
                 // 这里按 64 位比较（操作数已按类型扩展）
-                e_.aluRR(0x39, ar, br);
+                const bool cmpSgn = tdSigned(static_cast<uint8_t>(v.imm));
+                const bool cmpW = tdBytes(static_cast<uint8_t>(v.imm)) == 8;
+                if (cmpW) e_.aluRR(0x39, ar, br); else e_.aluRR32(0x39, ar, br);
                 uint8_t cc = 0x4;
                 switch (v.sub) {
-                    case CMP_LT: cc = 0x2; break;
-                    case CMP_LE: cc = 0x6; break;
+                    case CMP_LT: cc = cmpSgn ? 0xC : 0x2; break;
+                    case CMP_LE: cc = cmpSgn ? 0xE : 0x6; break;
                     case CMP_EQ: cc = 0x4; break;
                     case CMP_NE: cc = 0x5; break;
-                    case CMP_GT: cc = 0x7; break;
-                    case CMP_GE: cc = 0x3; break;
+                    case CMP_GT: cc = cmpSgn ? 0xF : 0x7; break;
+                    case CMP_GE: cc = cmpSgn ? 0xD : 0x3; break;
                     default: return false;
                 }
                 e_.setcc(cc, dst);
                 e_.movzxRR(dst, dst);
+                break;
+            }
+            case IR_NOT: {
+                const int w = tdBytes(v.td);
+                const int ar = regOf[static_cast<size_t>(v.a)];
+                if (ar != dst) e_.movRR(dst, ar);
+                e_.unaryF7(2, dst);
+                normalize(e_, dst, w, tdSigned(v.td));
                 break;
             }
             default: return false;
