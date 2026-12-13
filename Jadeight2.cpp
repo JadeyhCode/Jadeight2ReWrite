@@ -235,6 +235,7 @@ struct Thread {
     uint64_t* scope = nullptr;
     uint32_t scopeDepth = 0;
     uint32_t scopeCap = 0;
+    uint8_t* statics = nullptr;   // static 局部区（编译器启动时分配；偏移 192，见 codegen）
 
     std::vector<Frame> frames;     // 帧栈，恒有 1 个根帧
     const uint8_t* base = nullptr; // 模块 code 基址（缓存，削减取指解引用）
