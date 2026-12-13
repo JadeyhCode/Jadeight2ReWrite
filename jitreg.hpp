@@ -879,6 +879,7 @@ if (homes.size() > 6) return bail("L8");
     std::vector<int> want;          // 值的 dst 是否固定在某个 home 寄存器
     std::vector<int> st;
     std::map<int, int> cur;
+    std::set<int> immConsts;   // 只当作移位/±1 立即数使用的常量值
     auto addVal = [&](const IrVal& v, int wantHome) { vals.push_back(v); want.push_back(wantHome); return static_cast<int>(vals.size() - 1); };
     auto homeVal = [&](int h) -> int {
         auto it = cur.find(h);
@@ -965,6 +966,13 @@ if (homes.size() > 6) return bail("L8");
                 const int a = st.back(); st.pop_back();
                 auto tdOk = [&](int id) { return vals[static_cast<size_t>(id)].kind == IR_ALIAS || vals[static_cast<size_t>(id)].td == td; };
                 if (!tdOk(a) || !tdOk(b)) return bail("L22");
+                if (!isCmp && vals[static_cast<size_t>(b)].kind == IR_CONST) {
+                    const uint8_t bop = p[0];
+                    const bool immUse = (bop == OP_SHL || bop == OP_SHR) ||
+                                        ((bop == OP_ADD || bop == OP_SUB) &&
+                                         vals[static_cast<size_t>(b)].imm == 1);
+                    if (immUse) immConsts.insert(b);
+                }
                 IrVal v{};
                 v.kind = isCmp ? IR_CMP : IR_BIN;
                 v.td = isCmp ? TD_U8 : td;
@@ -1031,9 +1039,26 @@ if (homes.size() > 6) return bail("L8");
         used.insert(r);
     }
     // 发射
+    // 只作立即数使用、且没有其它操作数引用的常量：不发射（移位/±1 用立即数形式）
+    std::vector<bool> skipVal(vals.size(), false);
+    for (int ic : immConsts) {
+        bool realUse = false;
+        for (size_t j = 0; j < vals.size() && !realUse; ++j) {
+            if (static_cast<int>(j) == ic) continue;
+            const IrVal& u = vals[j];
+            if (u.kind != IR_BIN) { if (u.a == ic || u.b == ic) realUse = true; continue; }
+            const bool immForm = (u.op == OP_SHL || u.op == OP_SHR || u.op == OP_ADD || u.op == OP_SUB) &&
+                                 vals[static_cast<size_t>(u.b)].kind == IR_CONST &&
+                                 (u.op == OP_SHL || u.op == OP_SHR || vals[static_cast<size_t>(u.b)].imm == 1);
+            if (u.a == ic) realUse = true;
+            if (u.b == ic && !immForm) realUse = true;
+        }
+        if (!realUse) skipVal[static_cast<size_t>(ic)] = true;
+    }
     auto emitVals = [&](size_t from, size_t to) -> bool {
         for (size_t i = from; i < to; ++i) {
             IrVal& v = vals[i];
+            if (skipVal[i]) continue;
             const int dst = regOf[i];
             switch (v.kind) {
                 case IR_ALIAS: break;
