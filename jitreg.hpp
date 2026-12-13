@@ -1012,9 +1012,17 @@ bool Compiler::compileBlock(size_t startK) {
                 const int ar = regOf[static_cast<size_t>(v.a)], br = regOf[static_cast<size_t>(v.b)];
                 const bool u32 = (w == 4 && !sgn);
                 if (v.a != v.b && ar != dst) e_.movRR(dst, ar);
+                const bool bConst1 = (vals_[static_cast<size_t>(v.b)].kind == IR_CONST &&
+                                      vals_[static_cast<size_t>(v.b)].imm == 1);
                 switch (v.op) {
-                    case OP_ADD: u32 ? e_.aluRR32(0x01, dst, br) : e_.aluRR(0x01, dst, br); break;
-                    case OP_SUB: u32 ? e_.aluRR32(0x29, dst, br) : e_.aluRR(0x29, dst, br); break;
+                    case OP_ADD:
+                        if (bConst1) e_.incR(dst);
+                        else u32 ? e_.aluRR32(0x01, dst, br) : e_.aluRR(0x01, dst, br);
+                        break;
+                    case OP_SUB:
+                        if (bConst1) e_.decR(dst);
+                        else u32 ? e_.aluRR32(0x29, dst, br) : e_.aluRR(0x29, dst, br);
+                        break;
                     case OP_MUL: u32 ? e_.imulRR32(dst, br) : e_.imulRR(dst, br); break;
                     case OP_AND: u32 ? e_.aluRR32(0x21, dst, br) : e_.aluRR(0x21, dst, br); break;
                     case OP_OR:  u32 ? e_.aluRR32(0x09, dst, br) : e_.aluRR(0x09, dst, br); break;

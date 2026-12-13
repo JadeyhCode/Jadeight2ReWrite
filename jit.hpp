@@ -105,6 +105,8 @@ struct Enc {
     void imulRR32(int dst, int src) { rex(false, dst, 0, src); db(0x0F); db(0xAF); modrm(3, dst, src); }
     void shiftCL32(uint8_t ext, int r) { rex(false, 0, 0, r); db(0xD3); modrm(3, ext, r); }
     void unaryF7(uint8_t ext, int r) { rex(true, 0, 0, r); db(0xF7); modrm(3, ext, r); }
+    void incR(int r) { rex(true, 0, 0, r); db(0xFF); modrm(3, 0, r); }
+    void decR(int r) { rex(true, 0, 0, r); db(0xFF); modrm(3, 1, r); }
     void shiftCL(uint8_t ext, int r) { rex(true, 0, 0, r); db(0xD3); modrm(3, ext, r); }
     // setcc 目标是 8 位寄存器：SI/DI/SP/BP（码 4..7）与 r8..r15 必须带 REX，
     // 否则 rm=6 被解释成 DH、rm=7 成 BH —— 会静默写错寄存器。
