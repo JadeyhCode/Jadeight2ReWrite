@@ -99,6 +99,11 @@ struct Enc {
     void aluRI8(uint8_t ext, int dst, int8_t imm) { rex(true, 0, 0, dst); db(0x83); modrm(3, ext, dst); db(uint8_t(imm)); }
     void aluRI32(uint8_t ext, int dst, int32_t imm) { rex(true, 0, 0, dst); db(0x81); modrm(3, ext, dst); dd(uint32_t(imm)); }
     void imulRR(int dst, int src) { rex(true, dst, 0, src); db(0x0F); db(0xAF); modrm(3, dst, src); }
+    // 32 位形式：结果自动清零高 32 位，省掉 u32 的无符号 normalize
+    void aluRR32(uint8_t op, int dst, int src) { rex(false, src, 0, dst); db(op); modrm(3, src, dst); }
+    void movRI32(int reg, uint32_t v) { if (reg >= 8) db(0x41); db(uint8_t(0xB8 | (reg & 7))); dd(v); }
+    void imulRR32(int dst, int src) { rex(false, dst, 0, src); db(0x0F); db(0xAF); modrm(3, dst, src); }
+    void shiftCL32(uint8_t ext, int r) { rex(false, 0, 0, r); db(0xD3); modrm(3, ext, r); }
     void unaryF7(uint8_t ext, int r) { rex(true, 0, 0, r); db(0xF7); modrm(3, ext, r); }
     void shiftCL(uint8_t ext, int r) { rex(true, 0, 0, r); db(0xD3); modrm(3, ext, r); }
     // setcc 目标是 8 位寄存器：SI/DI/SP/BP（码 4..7）与 r8..r15 必须带 REX，

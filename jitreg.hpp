@@ -121,6 +121,13 @@ private:
     std::map<uint32_t, long> spAt_;
     std::map<uint32_t, std::vector<long>> scAt_;
     std::set<long> cacheableSlot_;   // 可以进寄存器缓存的帧槽（不取地址/不当指针/不进 MEMCPY）
+    std::map<uint32_t, std::vector<int>> touch_;   // 指令 → 触及的 home id
+    std::set<uint32_t> jmpTargets_;
+    uint32_t curAt_ = 0;
+    // 常量移位数前瞻：MOVI+PUSH 被跳过时，把常量直接交给 SHL/SHR
+    bool pendImm_ = false;
+    uint64_t pendVal_ = 0;
+    uint8_t pendTd_ = 0;
     std::vector<uint32_t> offs_;
     std::map<uint32_t, uint32_t> idxOf_;
     std::map<uint32_t, size_t> labelPos_;
@@ -186,9 +193,19 @@ private:
         int i = find(id);
         if (i >= 0) {
             Home& c = cache_[static_cast<size_t>(i)];
-            if (c.phys != value) e_.movRR(c.phys, value);
-            c.dirty = true; c.w = w; c.sgn = sgn;
-            return;
+            if (c.phys != value) {
+                // 旧值已死：不值得为它保留寄存器/写回内存，直接丢条目再走「无条目」路径
+                if (deadAfter(id, curAt_)) {
+                    cache_.erase(cache_.begin() + i);
+                } else {
+                    e_.movRR(c.phys, value);
+                    c.dirty = true; c.w = w; c.sgn = sgn;
+                    return;
+                }
+            } else {
+                c.dirty = true; c.w = w; c.sgn = sgn;
+                return;
+            }
         }
         if (value < 0) return;
         // 值没有被别的缓存条目占用 → 直接接管它（省一次 mov；MOVI/比较结果常见）
@@ -246,6 +263,7 @@ private:
     }
 
     bool analyze();
+    bool deadAfter(int id, uint32_t at);
     bool emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<long>& sc);
     void label(uint32_t off) { labelPos_[off] = e_.n(); }
     void fixJump(uint32_t target) { fixes_.push_back({e_.n() - 4, target}); }
@@ -360,6 +378,39 @@ bool Compiler::analyze() {
             if (!push(next, sp, sc)) return false;
         }
     }
+    // 每条指令触及的 home（用于写路径的「旧值已死」判断）
+    touch_.clear();
+    for (uint32_t off : offs_) {
+        const uint8_t* p = fn_ + off;
+        const long sp = spAt_.count(off) ? spAt_[off] : 0;
+        const auto& sc = scAt_[off];
+        const long sb = sc.empty() ? 0 : sc.back();
+        std::vector<int> t;
+        auto slot = [&](long q) { if (q >= 0) t.push_back(static_cast<int>(16 + q)); };
+        auto reg = [&](uint8_t r) { if (r < 16) t.push_back(static_cast<int>(r)); };
+        auto wOf = [&](int i) { return static_cast<long>(tdBytes(p[i])); };
+        switch (p[0]) {
+            case OP_PUSH_REG: reg(p[2]); slot(sp); break;
+            case OP_PUSH_IMM: slot(sp); break;
+            case OP_POP_REG: slot(sp - wOf(1)); reg(p[2]); break;
+            case OP_LOAD: case OP_STORE:
+                reg(p[2]);
+                if (sb == 0) slot(sb + static_cast<long>(rd32(p + 4)));
+                break;
+            case OP_MOV: reg(p[1]); reg(p[2]); break;
+            case OP_MOVI: reg(p[2]); break;
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR:
+            case OP_SHL: case OP_SHR: slot(sp - wOf(1)); slot(sp - 2 * wOf(1)); break;
+            case OP_CMP: slot(sp - wOf(2)); slot(sp - 2 * wOf(2)); break;
+            case OP_NEG: case OP_NOT: case OP_CVT: case OP_COUT: slot(sp - wOf(1)); break;
+            case OP_LEA: slot(sp); if (p[1] == 0 && sb == 0) slot(sb + static_cast<long>(rd32(p + 2))); break;
+            case OP_GET_ADDRS: slot(sp); slot(sp + 8); slot(sp + 16); slot(sp + 24); break;
+            case OP_GET_SYSTEM: slot(sp); break;
+            case OP_BRANCH: slot(sp - 1); break;
+            default: break;
+        }
+        touch_[off] = std::move(t);
+    }
     // 帧槽缓存资格：sb==0 的 LOAD/STORE 槽，且不被 LEA 取地址、不当 mode1 指针、不进 MEMCPY
     {
         std::set<long> banned;
@@ -430,8 +481,12 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             if (!tdPtr(td) && tdSigned(td) && w < 8) v = signExtend(v, w);
             const int phys = allocPhys(-1);
             if (phys < 0) return false;
-            e_.movRI(phys, v);
-            normalize(e_, phys, w, tdSigned(td));
+            if (w == 4 && !tdSigned(td)) {
+                e_.movRI32(phys, static_cast<uint32_t>(v));   // 自动清零高 32 位
+            } else {
+                e_.movRI(phys, v);
+                normalize(e_, phys, w, tdSigned(td));
+            }
             write(r, 8, phys, false);
             regConst_[r] = v & (w == 8 ? ~0ull : ((1ull << (w * 8)) - 1));
             return true;
@@ -461,8 +516,12 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             if (!tdPtr(td) && tdSigned(td) && w < 8) v = signExtend(v, w);
             const int phys = allocPhys(-1);
             if (phys < 0) return false;
-            e_.movRI(phys, v);
-            normalize(e_, phys, w, tdSigned(td));
+            if (w == 4 && !tdSigned(td)) {
+                e_.movRI32(phys, static_cast<uint32_t>(v));
+            } else {
+                e_.movRI(phys, v);
+                normalize(e_, phys, w, tdSigned(td));
+            }
             write(16 + static_cast<int>(sp), w, phys, tdSigned(td));
             slotConst_[16 + static_cast<int>(sp)] = v & (w == 8 ? ~0ull : ((1ull << (w * 8)) - 1));
             return true;
@@ -580,19 +639,29 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
         case OP_SHL: case OP_SHR: {
             const uint8_t td = p[1], w = tdBytes(td);
             const bool sgn = tdSigned(td);
+            const bool u32 = (w == 4 && !sgn);
             const int b = read(16 + static_cast<int>(sp - w), w, sgn);
             const int a = read(16 + static_cast<int>(sp - 2 * w), w, sgn, b);
             if (a < 0 || b < 0) return false;
             switch (op) {
-                case OP_ADD: e_.aluRR(0x01, a, b); break;
-                case OP_SUB: e_.aluRR(0x29, a, b); break;
-                case OP_MUL: e_.imulRR(a, b); break;
-                case OP_AND: e_.aluRR(0x21, a, b); break;
-                case OP_OR:  e_.aluRR(0x09, a, b); break;
-                case OP_XOR: e_.aluRR(0x31, a, b); break;
+                case OP_ADD: u32 ? e_.aluRR32(0x01, a, b) : e_.aluRR(0x01, a, b); break;
+                case OP_SUB: u32 ? e_.aluRR32(0x29, a, b) : e_.aluRR(0x29, a, b); break;
+                case OP_MUL: u32 ? e_.imulRR32(a, b) : e_.imulRR(a, b); break;
+                case OP_AND: u32 ? e_.aluRR32(0x21, a, b) : e_.aluRR(0x21, a, b); break;
+                case OP_OR:  u32 ? e_.aluRR32(0x09, a, b) : e_.aluRR(0x09, a, b); break;
+                case OP_XOR: u32 ? e_.aluRR32(0x31, a, b) : e_.aluRR(0x31, a, b); break;
                 default: {
                     // 常量移位数：直接 shl/shr/sar r, imm8（x86 与 VM 一样按位宽取模），
                     // 省掉「装 CL + 为 CL 驱逐缓存条目」。
+                    if (pendImm_ && pendTd_ == td) {
+                        const uint8_t ext = (op == OP_SHL) ? 4 : (sgn ? 7 : 5);
+                        e_.rex(w == 8, 0, 0, a);
+                        e_.db(0xC1);
+                        e_.modrm(3, ext, a);
+                        e_.db(static_cast<uint8_t>(pendVal_ & 0xFF));
+                        pendImm_ = false;
+                        break;
+                    }
                     auto cit = slotConst_.find(16 + static_cast<int>(sp - w));
                     if (cit != slotConst_.end()) {
                         const uint8_t ext = (op == OP_SHL) ? 4 : (sgn ? 7 : 5);
@@ -609,11 +678,12 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
                             if (cache_[k].phys == RCX) { spillHome(cache_[k]); cache_.erase(cache_.begin() + static_cast<long>(k)); break; }
                         e_.movRR(RCX, b);
                     }
-                    e_.shiftCL(op == OP_SHL ? 4 : (sgn ? 7 : 5), a);
+                    if (u32) e_.shiftCL32(op == OP_SHL ? 4 : 5, a);
+                    else e_.shiftCL(op == OP_SHL ? 4 : (sgn ? 7 : 5), a);
                     break;
                 }
             }
-            normalize(e_, a, w, sgn);
+            if (!u32) normalize(e_, a, w, sgn);
             write(16 + static_cast<int>(sp - 2 * w), w, a, sgn);
             return true;
         }
@@ -699,6 +769,21 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
 }
 
 
+bool Compiler::deadAfter(int id, uint32_t at) {
+    auto idx = idxOf_.find(at);
+    if (idx == idxOf_.end()) return true;
+    for (size_t k = idx->second + 1; k < offs_.size(); ++k) {
+        const uint32_t off = offs_[k];
+        if (jmpTargets_.count(off)) return true;
+        auto it = touch_.find(off);
+        if (it != touch_.end())
+            for (int t : it->second) if (t == id) return false;
+        const uint8_t op = fn_[off];
+        if (op == OP_JMP || op == OP_BRANCH || op == OP_RET || op == OP_HALT) return true;
+    }
+    return true;
+}
+
 bool Compiler::run(std::vector<uint8_t>& out) {
     if (!analyze()) {
         if (std::getenv("JADEIGHT_REGJIT_DEBUG")) std::fprintf(stderr, "[jitreg] bail: %s\n", why_.c_str());
@@ -712,11 +797,13 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         }
     }
     std::set<uint32_t> targets;
+    jmpTargets_.clear();
     targets.insert(0);
     for (uint32_t off : offs_) {
         const uint8_t op = fn_[off];
         if (op == OP_JMP || op == OP_BRANCH) targets.insert(rd32(fn_ + off + 1));
     }
+    jmpTargets_ = targets;
 
     emitPrologue(e_, nullptr);
     e_.movRR(R11, R12);
@@ -726,11 +813,27 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         const uint32_t len = (k + 1 < offs_.size()) ? offs_[k + 1] - off : n_ - off;
         auto it = spAt_.find(off);
         if (it == spAt_.end()) continue;
+        // 前瞻：MOVI td r imm; PUSH_REG td r; SHL/SHR td —— 立即数移位不需要前两条
+        if (fn_[off] == OP_MOVI && k + 2 < offs_.size() && !targets.count(offs_[k + 1])) {
+            const uint8_t* q1 = fn_ + offs_[k + 1];
+            const uint8_t* q2 = fn_ + offs_[k + 2];
+            const uint8_t tdM = fn_[off + 1];
+            if (q1[0] == OP_PUSH_REG && q1[2] == fn_[off + 2] && q2[1] == tdM &&
+                (q2[0] == OP_SHL || q2[0] == OP_SHR)) {
+                const uint8_t w = tdBytes(tdM);
+                uint64_t v = 0;
+                std::memcpy(&v, fn_ + off + 3, w);
+                pendImm_ = true; pendVal_ = v; pendTd_ = tdM;
+                k += 1;          // 跳过 MOVI 与 PUSH（循环末尾 ++k → SHL）
+                continue;
+            }
+        }
         if (targets.count(off)) {
             spillAll();
             regConst_.clear(); slotConst_.clear();
             label(off);
         }
+        curAt_ = off;
         if (!emitInsn(off, len, it->second, scAt_[off])) {
             if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
                 std::fprintf(stderr, "[jitreg] emit bail @%u %s\n", off, opName(fn_[off]).data());
