@@ -187,6 +187,13 @@ private:
             return;
         }
         if (value < 0) return;
+        // 值没有被别的缓存条目占用 → 直接接管它（省一次 mov；MOVI/比较结果常见）
+        bool owned = false;
+        for (auto& c : cache_) if (c.phys == value) { owned = true; break; }
+        if (!owned) {
+            cache_.push_back(Home{id, value, w, sgn, true});
+            return;
+        }
         int p = allocPhys(-1);
         if (p >= 0) {
             if (p != value) e_.movRR(p, value);
@@ -656,6 +663,11 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         e_.v[f.at + 3] = static_cast<uint8_t>(r32 >> 24);
     }
     out = std::move(e_.v);
+    if (std::getenv("JADEIGHT_DUMP_REG")) {
+        char nm[64];
+        std::snprintf(nm, sizeof nm, "/tmp/jr_%u.bin", unsigned(fn_ - vm_->module.code()));
+        if (FILE* f = std::fopen(nm, "wb")) { std::fwrite(out.data(), 1, out.size(), f); std::fclose(f); }
+    }
     if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
         std::fprintf(stderr, "[jitreg] ok fn=%u bc=%u code=%zu\n",
                      unsigned(fn_ - vm_->module.code()), unsigned(n_), out.size());
