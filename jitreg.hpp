@@ -126,6 +126,8 @@ private:
     struct Fix { size_t at; uint32_t target; };
     std::vector<Fix> fixes_;
     std::vector<Home> cache_;
+    // 常量跟踪：寄存器/栈槽里已知的立即数（MOVI/PUSH_IMM 产生，任何写入即失效）
+    std::map<int, uint64_t> regConst_, slotConst_;
     std::string why_;
 
     int find(int id) {
@@ -179,6 +181,7 @@ private:
         return p;
     }
     void write(int id, uint8_t w, int value, bool sgn = false) {
+        if (id < 16) regConst_.erase(id); else slotConst_.erase(id);
         int i = find(id);
         if (i >= 0) {
             Home& c = cache_[static_cast<size_t>(i)];
@@ -402,6 +405,7 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             e_.movRI(phys, v);
             normalize(e_, phys, w, tdSigned(td));
             write(r, 8, phys, false);
+            regConst_[r] = v & (w == 8 ? ~0ull : ((1ull << (w * 8)) - 1));
             return true;
         }
         case OP_MOV: {
@@ -417,6 +421,8 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             const int v = read(r, 8, false);
             if (v < 0) return false;
             write(16 + static_cast<int>(sp), w, v, tdSigned(td));
+            auto it = regConst_.find(r);
+            if (it != regConst_.end()) slotConst_[16 + static_cast<int>(sp)] = it->second;
             return true;
         }
         case OP_PUSH_IMM: {
@@ -429,6 +435,7 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             e_.movRI(phys, v);
             normalize(e_, phys, w, tdSigned(td));
             write(16 + static_cast<int>(sp), w, phys, tdSigned(td));
+            slotConst_[16 + static_cast<int>(sp)] = v & (w == 8 ? ~0ull : ((1ull << (w * 8)) - 1));
             return true;
         }
         case OP_POP_REG: {
@@ -521,6 +528,18 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
                 case OP_OR:  e_.aluRR(0x09, a, b); break;
                 case OP_XOR: e_.aluRR(0x31, a, b); break;
                 default: {
+                    // 常量移位数：直接 shl/shr/sar r, imm8（x86 与 VM 一样按位宽取模），
+                    // 省掉「装 CL + 为 CL 驱逐缓存条目」。
+                    auto cit = slotConst_.find(16 + static_cast<int>(sp - w));
+                    if (cit != slotConst_.end()) {
+                        const uint8_t ext = (op == OP_SHL) ? 4 : (sgn ? 7 : 5);
+                        e_.rex(w == 8, 0, 0, a);
+                        e_.db(0xC1);
+                        e_.modrm(3, ext, a);
+                        e_.db(static_cast<uint8_t>(cit->second & 0xFF));
+                        slotConst_.erase(cit);
+                        break;
+                    }
                     if (a == RCX) return false;
                     if (b != RCX) {
                         for (size_t k = 0; k < cache_.size(); ++k)
@@ -609,6 +628,7 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             return true;
         case OP_CALL:
             flush(sp);
+            regConst_.clear();
             callHelper(reinterpret_cast<void*>(+jitCallImpl), {rd16(p + 1), rd32(p + 3), rd32(p + 7)}, sp, true);
             return true;
         default: return false;
@@ -644,6 +664,7 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         if (it == spAt_.end()) continue;
         if (targets.count(off)) {
             spillAll();
+            regConst_.clear(); slotConst_.clear();
             label(off);
         }
         if (!emitInsn(off, len, it->second, scAt_[off])) {
