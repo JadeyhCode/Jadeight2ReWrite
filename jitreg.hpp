@@ -853,7 +853,7 @@ bool Compiler::compileLoop(size_t startK) {
             case OP_POP_REG: reg(p[2]); break;
             case OP_LOAD: case OP_STORE:
                 reg(p[2]);
-                if (p[3] == 0 && !scAt_[offs_[k]].empty() && scAt_[offs_[k]].back() == 0) {
+                if (p[3] == 0 && (scAt_[offs_[k]].empty() || scAt_[offs_[k]].back() == 0)) {
                     slot(rd32(p + 4));
                     if (!noteW(16 + static_cast<int>(rd32(p + 4)), tdBytes(p[1]))) return bail("L7");
                 }
@@ -863,7 +863,8 @@ bool Compiler::compileLoop(size_t startK) {
             default: break;
         }
     }
-    if (homes.size() > 6) return bail("L8");
+        if (std::getenv("JADEIGHT_IR_DEBUG")) { std::fprintf(stderr, "[loop] homes:"); for (int h : homes) std::fprintf(stderr, " %d", h); std::fprintf(stderr, "\n"); }
+if (homes.size() > 6) return bail("L8");
     std::fill(std::begin(loopHomeReg_), std::end(loopHomeReg_), -1);
     int poolIdx = 0;
     std::set<int> reserved;
@@ -1021,6 +1022,7 @@ bool Compiler::compileLoop(size_t startK) {
         }
         if (want[i] >= 0 && loopHomeReg_[want[i]] >= 0) {
             regOf[i] = loopHomeReg_[want[i]];
+            if (std::getenv("JADEIGHT_IR_DEBUG")) std::fprintf(stderr, "[alloc] i=%zu want=%d homeReg=%d\n", i, want[i], loopHomeReg_[want[i]]);
             continue;
         }
         const int r = alloc(used);
@@ -1501,7 +1503,7 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         if (!std::getenv("JADEIGHT_NO_IRJIT") && (k == 0 || targets.count(off))) {
             branchCond_ = -1;
             // 循环级 IR：while 条件循环仍死循环（docs/14-JIT），修好前不接入。
-            // if (std::getenv("JADEIGHT_LOOPJIT") && compileLoop(k)) { k = irNextK_ - 1; continue; }
+            if (!std::getenv("JADEIGHT_NO_LOOPJIT") && compileLoop(k)) { k = irNextK_ - 1; continue; }   // 循环级 IR（默认开）
             branchCond_ = -1;
             if (compileBlock(k)) { k = irNextK_ - 1; continue; }
         }
