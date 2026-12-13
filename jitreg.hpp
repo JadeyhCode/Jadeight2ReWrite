@@ -805,7 +805,8 @@ bool Compiler::deadAfter(int id, uint32_t at) {
 // ---------------- 循环级 IR：头+体整体编译，局部变量跨回边常驻寄存器 ----------------
 bool Compiler::compileLoop(size_t startK) {
     const uint32_t hdrOff = offs_[startK];
-    auto bail = [&](const char* why) { if (std::getenv("JADEIGHT_IR_DEBUG")) std::fprintf(stderr, "[loop] off=%u bail: %s\n", hdrOff, why); return false; };
+    if (std::getenv("JADEIGHT_IR_DEBUG")) std::fprintf(stderr, "[loop] try off=%u op=%u\n", hdrOff, unsigned(fn_[hdrOff]));
+    auto bail = [&](const char* why) { if (std::getenv("JADEIGHT_IR_DEBUG")) std::fprintf(stderr, "[loop] off=%u op=%u bail: %s\n", hdrOff, unsigned(fn_[hdrOff]), why); return false; };
     size_t hdrEnd = startK;
     while (hdrEnd < offs_.size()) {
         const uint8_t op = fn_[offs_[hdrEnd]];
@@ -934,7 +935,7 @@ bool Compiler::compileLoop(size_t startK) {
             }
             case OP_PUSH_REG: {
                 auto it = cur.find(p[2]);
-                if (it == cur.end()) return bail("L18");
+                if (it == cur.end()) { if (std::getenv("JADEIGHT_IR_DEBUG")) std::fprintf(stderr, "[loop] push unknown reg R%u at off=%u\n", unsigned(p[2]), offs_[k]); return bail("L18"); }
                 st.push_back(it->second);
                 break;
             }
@@ -994,6 +995,7 @@ bool Compiler::compileLoop(size_t startK) {
     };
     for (size_t k = startK; k < exitK; ++k) if (!process(k)) return bail("L27");
     const int cond = branchCond_;
+    if (std::getenv("JADEIGHT_IR_DEBUG")) std::fprintf(stderr, "[loop] off=%u cond=%d kind=%u a=%d b=%d nvals=%zu\n", hdrOff, cond, cond>=0?unsigned(vals[static_cast<size_t>(cond)].kind):0u, cond>=0?vals[static_cast<size_t>(cond)].a:-1, cond>=0?vals[static_cast<size_t>(cond)].b:-1, vals.size());
     if (cond < 0 || !st.empty()) return bail("L28");
     const size_t hdrCount = vals.size();
     for (size_t k = bodyStart; k < endK; ++k) if (!process(k)) return bail("L29");
@@ -1045,22 +1047,23 @@ bool Compiler::compileLoop(size_t startK) {
                     const bool u32 = (w == 4 && !sgn);
                     const int ar = regOf[static_cast<size_t>(v.a)], br = regOf[static_cast<size_t>(v.b)];
                     const bool bConst = (vals[static_cast<size_t>(v.b)].kind == IR_CONST);
-                    if (v.op == OP_ADD && bConst && vals[static_cast<size_t>(v.b)].imm == 1) { e_.incR(ar); break; }
+                    if (ar != dst) e_.movRR(dst, ar);   // 目标可能不是 a 的寄存器
+                    if (v.op == OP_ADD && bConst && vals[static_cast<size_t>(v.b)].imm == 1) { e_.incR(dst); break; }
                     if (v.op == OP_SHL || v.op == OP_SHR) {
                         if (bConst) {
                             const uint8_t ext = (v.op == OP_SHL) ? 4 : (sgn ? 7 : 5);
-                            e_.rex(w == 8, 0, 0, ar); e_.db(0xC1); e_.modrm(3, ext, ar);
+                            e_.rex(w == 8, 0, 0, dst); e_.db(0xC1); e_.modrm(3, ext, dst);
                             e_.db(static_cast<uint8_t>(vals[static_cast<size_t>(v.b)].imm & 0xFF));
                         } else {
                             if (br != RCX) e_.movRR(RCX, br);
-                            e_.shiftCL(v.op == OP_SHL ? 4 : (sgn ? 7 : 5), ar);
+                            e_.shiftCL(v.op == OP_SHL ? 4 : (sgn ? 7 : 5), dst);
                         }
                         break;
                     }
                     const uint8_t opc = v.op == OP_ADD ? 0x01 : v.op == OP_SUB ? 0x29 : v.op == OP_AND ? 0x21 : v.op == OP_OR ? 0x09 : 0x31;
-                    if (v.op == OP_MUL) u32 ? e_.imulRR32(ar, br) : e_.imulRR(ar, br);
-                    else u32 ? e_.aluRR32(opc, ar, br) : e_.aluRR(opc, ar, br);
-                    if (!u32) normalize(e_, ar, w, sgn);
+                    if (v.op == OP_MUL) u32 ? e_.imulRR32(dst, br) : e_.imulRR(dst, br);
+                    else u32 ? e_.aluRR32(opc, dst, br) : e_.aluRR(opc, dst, br);
+                    if (!u32) normalize(e_, dst, w, sgn);
                     break;
                 }
                 case IR_CMP: {
@@ -1101,6 +1104,11 @@ bool Compiler::compileLoop(size_t startK) {
         else loadSlot(e_, r, h - 16, homeWidth(h), false);
     }
     const int top = static_cast<int>(e_.n());
+    if (std::getenv("JADEIGHT_IR_DEBUG")) {
+        std::fprintf(stderr, "[loop] pre-emit cond=%d reg=%d hdrN=%zu n=%zu:", cond, regOf[static_cast<size_t>(cond)], hdrCount, vals.size());
+        for (size_t q = 0; q < vals.size(); ++q) std::fprintf(stderr, " v%zu(k%u,w%d,r%d)", q, unsigned(vals[q].kind), want[q], regOf[q]);
+        std::fprintf(stderr, "\n");
+    }
     if (!emitVals(0, hdrCount)) return bail("L34");
     const int cr = regOf[static_cast<size_t>(cond)];
     e_.db(0x85); e_.modrm(3, cr, cr);
@@ -1426,9 +1434,6 @@ bool Compiler::compileBlock(size_t startK) {
     if (termOp == OP_BRANCH) {
         if (branchCond_ < 0 || regOf[static_cast<size_t>(branchCond_)] < 0) return false;
         const int cr = regOf[static_cast<size_t>(branchCond_)];
-        if (std::getenv("JADEIGHT_IR_DEBUG"))
-            std::fprintf(stderr, "[block] cond=%d reg=%d nvals=%zu last=%d\n",
-                         branchCond_, cr, vals_.size(), vals_[static_cast<size_t>(branchCond_)].last);
         e_.db(0x85); e_.modrm(3, cr, cr);
         e_.db(0x0F); e_.db(0x85); e_.dd(0);
         fixJump(rd32(fn_ + offs_[endK - 1] + 1));
@@ -1495,7 +1500,8 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         }
         if (!std::getenv("JADEIGHT_NO_IRJIT") && (k == 0 || targets.count(off))) {
             branchCond_ = -1;
-            if (std::getenv("JADEIGHT_LOOPJIT") && compileLoop(k)) { k = irNextK_ - 1; continue; }
+            // 循环级 IR 尚在修正确性（见 docs/14-JIT），暂不进运行路径：
+            // if (std::getenv("JADEIGHT_LOOPJIT") && compileLoop(k)) { k = irNextK_ - 1; continue; }
             branchCond_ = -1;
             if (compileBlock(k)) { k = irNextK_ - 1; continue; }
         }
