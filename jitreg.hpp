@@ -127,21 +127,14 @@ private:
     std::vector<Fix> fixes_;
     std::vector<Home> cache_;
     std::string why_;
-    // 循环级分配：循环 [start,end] 内的局部槽固定在寄存器里
-    struct LoopAlloc { uint32_t start, end; int phys; long off; uint8_t w; bool sgn; };
-    std::vector<LoopAlloc> loops_;
 
     int find(int id) {
         for (size_t i = 0; i < cache_.size(); ++i) if (cache_[i].id == id) return static_cast<int>(i);
         return -1;
     }
-    bool reservedLoop(int p) const {
-        for (auto& L : loops_) if (L.phys == p) return true;
-        return false;
-    }
     int freePhys(int exclude) {
         for (int p : kPool) {
-            if (p == exclude || reservedLoop(p)) continue;
+            if (p == exclude) continue;
             bool used = false;
             for (auto& c : cache_) if (c.phys == p) { used = true; break; }
             if (!used) return p;
@@ -154,8 +147,7 @@ private:
         else storeSlot(e_, c.phys, c.id - 16, c.w);
     }
     int pickVictim(int exclude) {
-        for (size_t i = 0; i < cache_.size(); ++i)
-            if (cache_[i].phys != exclude && !reservedLoop(cache_[i].phys)) return static_cast<int>(i);
+        for (size_t i = 0; i < cache_.size(); ++i) if (cache_[i].phys != exclude) return static_cast<int>(i);
         return -1;
     }
     int allocPhys(int exclude) {
@@ -243,7 +235,6 @@ private:
     }
 
     bool analyze();
-    void planLoops();
     bool emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<long>& sc);
     void label(uint32_t off) { labelPos_[off] = e_.n(); }
     void fixJump(uint32_t target) { fixes_.push_back({e_.n() - 4, target}); }
@@ -368,15 +359,11 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
     switch (op) {
         case OP_NOP: return true;
         case OP_HALT:
-            for (const LoopAlloc& L : loops_)
-                if (at >= L.start && at <= L.end) storeSlot(e_, L.phys, static_cast<int32_t>(L.off), L.w);
             flush(sp);
             callHelper(reinterpret_cast<void*>(+[](Thread* t) { t->state.store(1); }), {}, sp, false);
             emitEpilogue(e_);
             return true;
         case OP_RET:
-            for (const LoopAlloc& L : loops_)
-                if (at >= L.start && at <= L.end) storeSlot(e_, L.phys, static_cast<int32_t>(L.off), L.w);
             emitEpilogue(e_);
             return true;
         case OP_STACK_INIT:
@@ -448,10 +435,6 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             const uint8_t td = p[1], w = tdBytes(td), r = p[2];
             const uint8_t mode = p[3];
             const long off = static_cast<long>(rd32(p + 4));
-            if (mode == 0 && sb == 0) {
-                for (const LoopAlloc& L : loops_)
-                    if (L.off == off && at >= L.start && at <= L.end) { write(r, 8, L.phys, false); return true; }
-            }
             const int v = allocPhys(-1);
             if (v < 0) return false;
             if (mode == 0) loadSlotMem(e_, v, static_cast<int32_t>(off), w, tdSigned(td));
@@ -468,15 +451,6 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             const uint8_t td = p[1], w = tdBytes(td), r = p[2];
             const uint8_t mode = p[3];
             const long off = static_cast<long>(rd32(p + 4));
-            if (mode == 0 && sb == 0) {
-                for (const LoopAlloc& L : loops_)
-                    if (L.off == off && at >= L.start && at <= L.end) {
-                        const int v = read(r, 8, false);
-                        if (v < 0) return false;
-                        if (v != L.phys) e_.movRR(L.phys, v);
-                        return true;
-                    }
-            }
             const int v = read(r, 8, false);
             if (v < 0) return false;
             if (mode == 0) storeSlotMem(e_, v, static_cast<int32_t>(off), w);
@@ -614,15 +588,11 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
             return true;
         case OP_JMP:
             spillAll();
-            for (const LoopAlloc& L : loops_)
-                if (at >= L.start && at <= L.end) storeSlot(e_, L.phys, static_cast<int32_t>(L.off), L.w);
             e_.jmp(0);
             fixJump(rd32(p + 1));
             return true;
         case OP_BRANCH:
             spillAll();
-            for (const LoopAlloc& L : loops_)
-                if (at >= L.start && at <= L.end) storeSlot(e_, L.phys, static_cast<int32_t>(L.off), L.w);
             // cmp byte [r11+cond], 0; jne rel32 —— 省掉一次 movzx
             e_.db(0x41); e_.db(0x80); e_.modrm(2, 7, 4); e_.sib(0, 4, R11);
             e_.dd(static_cast<uint32_t>(static_cast<int32_t>(sp - 1)));
@@ -639,134 +609,6 @@ bool Compiler::emitInsn(uint32_t at, uint32_t len, long sp, const std::vector<lo
 }
 
 
-// 循环级分配：找到回边 [start,end]，把循环内访问的局部槽固定在寄存器里。
-// 约束（保守，保证正确）：
-//   · 循环内不能有 CALL（调用会让内存与寄存器失去同步）；
-//   · 槽不能被取地址（LEA/MEMCPY），宽度/符号在循环内一致；
-//   · 每个循环最多 2 个槽，总共最多 4 个，且一个槽只分配一次。
-// 同步方式：循环头（start）从内存装一次；循环内每个终止指令前写回内存。
-void Compiler::planLoops() {
-    loops_.clear();
-    struct LR { uint32_t start, end; };
-    std::vector<LR> cands;
-    for (uint32_t off : offs_) {
-        const uint8_t op = fn_[off];
-        if (op != OP_JMP && op != OP_BRANCH) continue;
-        const uint32_t t = rd32(fn_ + off + 1);
-        if (t >= off || !idxOf_.count(t)) continue;
-        cands.push_back({t, off});
-    }
-    if (std::getenv("JADEIGHT_REGJIT_DEBUG")) {
-        std::fprintf(stderr, "[jitreg]   cands=%zu:", cands.size());
-        for (auto& c : cands) std::fprintf(stderr, " [%u,%u]", c.start, c.end);
-        std::fprintf(stderr, "\n");
-    }
-    std::sort(cands.begin(), cands.end(), [](const LR& a, const LR& b) {
-        return (a.end - a.start) < (b.end - b.start);   // 内层优先
-    });
-    std::set<long> allocated;
-    std::set<int> usedPhys;
-    size_t maxAlloc = 4;
-    if (const char* mx = std::getenv("JADEIGHT_LOOP_MAX")) maxAlloc = std::strtoul(mx, nullptr, 10);
-    for (const LR& L : cands) {
-        if (loops_.size() >= maxAlloc) break;
-        // 循环里只要有走 helper 的指令（CALL/COUT/GET_ADDRS/DIV/堆分配/MEMCPY…），
-        // 物理寄存器就会被调用 clobber → 整个循环不做分配。
-        bool hasHelper = false;
-        for (uint32_t off : offs_) {
-            if (off < L.start || off > L.end) continue;
-            switch (fn_[off]) {
-                case OP_CALL: case OP_COUT: case OP_GET_ADDRS: case OP_GET_SYSTEM:
-                case OP_DIV: case OP_REM: case OP_NEW_HEAP: case OP_NEW_ARRAY:
-                case OP_DEL_HEAP: case OP_FREE_ARRAY: case OP_MEMCPY:
-                case OP_EXTERN_CALL: case OP_DL_REG: case OP_DL_CALL:
-                    hasHelper = true; break;
-                default: break;
-            }
-            if (hasHelper) break;
-        }
-        if (hasHelper) {
-            if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
-                std::fprintf(stderr, "[jitreg]   skip [%u,%u] helper\n", L.start, L.end);
-            continue;
-        }
-        // 本循环内被当作指针槽（mode1 / LEA / MEMCPY）的偏移：值必须留内存
-        std::set<long> ptrSlots;
-        for (uint32_t off : offs_) {
-            if (off < L.start || off > L.end) continue;
-            if (!spAt_.count(off)) continue;
-            const auto& sc2 = scAt_[off];
-            if ((sc2.empty() ? 0 : sc2.back()) != 0) continue;
-            const uint8_t op2 = fn_[off];
-            if ((op2 == OP_LOAD || op2 == OP_STORE) && fn_[off + 3] == 1) {
-                ptrSlots.insert(static_cast<long>(rd32(fn_ + off + 4)));
-                if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
-                    std::fprintf(stderr, "[jitreg]     ptr@%u %s mode1 off=%u\n", off,
-                                 op2 == OP_LOAD ? "LOAD" : "STORE", rd32(fn_ + off + 4));
-            }
-            if (op2 == OP_LEA && fn_[off + 1] == 0) ptrSlots.insert(static_cast<long>(rd32(fn_ + off + 2)));
-            if (op2 == OP_MEMCPY) {
-                if (fn_[off + 1] == 0) ptrSlots.insert(static_cast<long>(rd64(fn_ + off + 2)));
-                if (fn_[off + 10] == 0) ptrSlots.insert(static_cast<long>(rd64(fn_ + off + 11)));
-            }
-        }
-        std::map<long, std::pair<uint8_t, bool>> slots;
-        std::set<long> bad;
-        if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
-            std::fprintf(stderr, "[jitreg]   loop [%u,%u]\n", L.start, L.end);
-        for (uint32_t off : offs_) {
-            if (off < L.start || off > L.end) continue;
-            if (!spAt_.count(off)) continue;
-            const uint8_t op = fn_[off];
-            if (op != OP_LOAD && op != OP_STORE) continue;
-            const auto& sc = scAt_[off];
-            if ((sc.empty() ? 0 : sc.back()) != 0) continue;
-            const uint8_t td = fn_[off + 1];
-            if (tdFloat(td)) continue;
-            const long sl = static_cast<long>(rd32(fn_ + off + 4));
-            const uint8_t w = tdBytes(td);
-            const bool sg = tdSigned(td);
-            auto it = slots.find(sl);
-            if (it == slots.end()) slots[sl] = {w, sg};
-            else if (it->second.first != w || it->second.second != sg) bad.insert(sl);
-        }
-        if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
-            std::fprintf(stderr, "[jitreg]   loop [%u,%u] slots=%zu\n", L.start, L.end, slots.size());
-        int taken = 0;
-        for (auto& kv : slots) {
-            if (taken >= 2) break;
-            const long sl = kv.first;
-            if (bad.count(sl) || allocated.count(sl) || ptrSlots.count(sl)) {
-                if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
-                    std::fprintf(stderr, "[jitreg]   slot %ld rejected bad=%d alloc=%d ptr=%d\n",
-                                 sl, int(bad.count(sl)), int(allocated.count(sl)), int(ptrSlots.count(sl)));
-                continue;
-            }
-            int phys = -1;
-            // RAX 被 BRANCH 取条件、flush 用；RCX 被变长移位用 → 不分配给循环槽
-            for (int c : kPool) if (c != RAX && c != RCX && c != R8 && c != R9 && !usedPhys.count(c)) { phys = c; break; }
-            if (phys < 0) break;
-            usedPhys.insert(phys);
-            allocated.insert(sl);
-            loops_.push_back(LoopAlloc{L.start, L.end, phys, sl, kv.second.first, kv.second.second});
-            if (std::getenv("JADEIGHT_REGJIT_DEBUG")) {
-                std::fprintf(stderr, "[jitreg]     --- loop [%u,%u] slot=%ld ---\n", L.start, L.end, sl);
-                for (uint32_t o2 : offs_) {
-                    if (o2 < L.start || o2 > L.end) continue;
-                    const uint8_t* q = fn_ + o2;
-                    std::fprintf(stderr, "[jitreg]     %5u %-14s td=%u r=%u mode=%u off=%u tgt=%u\n",
-                                 o2, opName(q[0]).data(), q[1], q[2], q[3],
-                                 rd32(fn_ + o2 + 4), rd32(fn_ + o2 + 1));
-                }
-            }
-            if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
-                std::fprintf(stderr, "[jitreg] loop [%u,%u] slot=%ld phys=%d w=%u sgn=%d\n",
-                             L.start, L.end, sl, phys, unsigned(kv.second.first), int(kv.second.second));
-            ++taken;
-        }
-    }
-}
-
 bool Compiler::run(std::vector<uint8_t>& out) {
     if (!analyze()) {
         if (std::getenv("JADEIGHT_REGJIT_DEBUG")) std::fprintf(stderr, "[jitreg] bail: %s\n", why_.c_str());
@@ -778,20 +620,6 @@ bool Compiler::run(std::vector<uint8_t>& out) {
             std::fprintf(stderr, "%5u %-12s td=%u r=%u m=%u off=%u tgt=%u\n", o,
                          opName(q[0]).data(), q[1], q[2], q[3], rd32(fn_ + o + 4), rd32(fn_ + o + 1));
         }
-    }
-    if (std::getenv("JADEIGHT_LOOPALLOC")) {
-        bool skip = false;
-        if (const char* sk = std::getenv("JADEIGHT_LOOP_SKIP")) {
-            char buf[256];
-            std::strncpy(buf, sk, sizeof buf - 1); buf[sizeof buf - 1] = 0;
-            for (char* tok = std::strtok(buf, ","); tok; tok = std::strtok(nullptr, ","))
-                if (static_cast<uint32_t>(std::strtoul(tok, nullptr, 10)) ==
-                    static_cast<uint32_t>(fn_ - vm_->module.code())) skip = true;
-        }
-        if (!skip) planLoops();
-        if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
-            std::fprintf(stderr, "[jitreg] fn@%ld loops=%zu\n",
-                         static_cast<long>(fn_ - vm_->module.code()), loops_.size());
     }
     std::set<uint32_t> targets;
     targets.insert(0);
@@ -810,9 +638,6 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         if (targets.count(off)) {
             spillAll();
             label(off);
-            // 循环头：把被分配的槽从内存装进寄存器（回边也会重新经过这里，语义仍正确）
-            for (const LoopAlloc& L : loops_)
-                if (L.start == off) loadSlotMem(e_, L.phys, static_cast<int32_t>(L.off), L.w, L.sgn);
         }
         if (!emitInsn(off, len, it->second, scAt_[off])) {
             if (std::getenv("JADEIGHT_REGJIT_DEBUG"))
