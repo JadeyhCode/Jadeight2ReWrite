@@ -1500,7 +1500,7 @@ bool Compiler::run(std::vector<uint8_t>& out) {
         }
         if (!std::getenv("JADEIGHT_NO_IRJIT") && (k == 0 || targets.count(off))) {
             branchCond_ = -1;
-            // 循环级 IR：while 条件循环仍有死循环缺陷（docs/14-JIT），修好前不进运行路径。
+            // 循环级 IR：while 条件循环仍死循环（docs/14-JIT），修好前不接入。
             // if (std::getenv("JADEIGHT_LOOPJIT") && compileLoop(k)) { k = irNextK_ - 1; continue; }
             branchCond_ = -1;
             if (compileBlock(k)) { k = irNextK_ - 1; continue; }
