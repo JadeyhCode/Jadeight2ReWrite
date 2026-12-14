@@ -237,6 +237,7 @@ struct Thread {
     uint32_t scopeDepth = 0;
     uint32_t scopeCap = 0;
     uint8_t* statics = nullptr;   // static 局部区（编译器启动时分配；偏移 192，见 codegen）
+    uint64_t closureEnv = 0;      // 当前闭包环境指针（偏移 200，见 codegen kClosureEnvOff）
 
     std::vector<Frame> frames;     // 帧栈，恒有 1 个根帧
     const uint8_t* base = nullptr; // 模块 code 基址（缓存，削减取指解引用）
@@ -1037,7 +1038,9 @@ static void execute(Thread& t) {
         const uint32_t sigOff = rdLE<uint32_t>(p + 5);
         const uint32_t outOff = rdLE<uint32_t>(p + 9);
         void* fn = reinterpret_cast<void*>(loadRaw(SLOT(fnOff), 8));
-        const int32_t idx = dlRegister(fn, reinterpret_cast<const char*>(SLOT(sigOff)));
+        // sigOff 槽里存的是签名串指针（字符串字面量地址），不是字符本身的起始槽
+        const char* sig = reinterpret_cast<const char*>(loadRaw(SLOT(sigOff), 8));
+        const int32_t idx = dlRegister(fn, sig);
         storeRaw(SLOT(outOff), static_cast<uint64_t>(static_cast<int64_t>(idx)), 8);
         NEXT(13);
     }
