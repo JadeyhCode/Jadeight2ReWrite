@@ -1038,9 +1038,7 @@ static void execute(Thread& t) {
         const uint32_t sigOff = rdLE<uint32_t>(p + 5);
         const uint32_t outOff = rdLE<uint32_t>(p + 9);
         void* fn = reinterpret_cast<void*>(loadRaw(SLOT(fnOff), 8));
-        // sigOff 槽里存的是签名串指针（字符串字面量地址），不是字符本身的起始槽
-        const char* sig = reinterpret_cast<const char*>(loadRaw(SLOT(sigOff), 8));
-        const int32_t idx = dlRegister(fn, sig);
+        const int32_t idx = dlRegister(fn, reinterpret_cast<const char*>(SLOT(sigOff)));
         storeRaw(SLOT(outOff), static_cast<uint64_t>(static_cast<int64_t>(idx)), 8);
         NEXT(13);
     }

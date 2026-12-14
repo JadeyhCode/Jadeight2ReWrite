@@ -312,8 +312,7 @@ inline void jitExternCall(Thread* t, const uint8_t* p) { jitFfiCall(t, p[1], rdL
 inline void jitDlReg(Thread* t, const uint8_t* p) {
     const uint32_t fnOff = rdLE<uint32_t>(p + 1), sigOff = rdLE<uint32_t>(p + 5), outOff = rdLE<uint32_t>(p + 9);
     void* fn = reinterpret_cast<void*>(loadRaw(t->slot(fnOff), 8));
-    const char* sig = reinterpret_cast<const char*>(loadRaw(t->slot(sigOff), 8));
-    const int32_t idx = dlRegister(fn, sig);
+    const int32_t idx = dlRegister(fn, reinterpret_cast<const char*>(t->slot(sigOff)));
     storeRaw(t->slot(outOff), static_cast<uint64_t>(static_cast<int64_t>(idx)), 8);
 }
 inline void jitDlCall(Thread* t, const uint8_t* p) {
