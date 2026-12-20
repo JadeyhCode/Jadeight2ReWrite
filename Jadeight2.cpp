@@ -221,6 +221,11 @@ struct Frame {
     uint64_t stackPtr = 0;         // 调用者的 stackPtr = 被调函数的帧基址
     uint32_t scopeDepth = 0;       // 调用者的作用域深度
     uint64_t r14 = 0, r15 = 0;     // 调用者的 R14/R15
+    // R9..R13 是全局不变量寄存器：R10=&Thread（静态区基址）、R12=bcBase、
+    // R13=ECS world、R9/R11 备用。它们同时又是第 6..10 个实参的寄存器
+    // （R4+i 传参），被调函数写实参会覆盖调用者的全局值 → 返回后
+    // pushStaticsBase 算出垃圾地址（曾导致 MEMCPY 段错误）。
+    uint64_t r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0;
     uint32_t fnBase = 0;           // 调用者的函数基址（函数相对跳转用）
 };
 
@@ -570,9 +575,18 @@ static void execute(Thread& t) {
         if (idx >= mod.funcCount()) goto L_TRAP;
         p += 11;
         const uint64_t sb = SCOPE_BASE;
-        t.frames.push_back(Frame{p, t.stackPtr, t.scopeDepth, regs[14], regs[15], t.fnBase});
+        t.frames.push_back(Frame{p, t.stackPtr, t.scopeDepth, regs[14], regs[15],
+                                  regs[9], regs[10], regs[11], regs[12], regs[13], t.fnBase});
         regs[15] = reinterpret_cast<uint64_t>(t.stack + sb + argOff); // 参数基址
         regs[14] = reinterpret_cast<uint64_t>(t.stack + sb + retOff); // 返回值地址
+        // R9..R12 是全局不变量（R10=&Thread、R12=bcBase、R9=size 字段地址、R11=mgr），
+        // 但它们同时是第 6..9 个实参的寄存器（R4+i 传参，最多 8 个实参 → R4..R11）。
+        // 调用前的实参准备会覆盖 R10，所以必须在 CALL 时按当前线程重新建立；
+        // 被调函数和返回后的调用者都依赖它们（曾致 pushStaticsBase 取到垃圾地址）。
+        regs[9] = reinterpret_cast<uint64_t>(&mod.sizeField);
+        regs[10] = reinterpret_cast<uint64_t>(&t);
+        regs[11] = reinterpret_cast<uint64_t>(vm.mgr.get());
+        regs[12] = reinterpret_cast<uint64_t>(base);
         t.fnBase = mod.fn(idx).entry;
         p = base + t.fnBase;
         DISPATCH;
@@ -584,9 +598,14 @@ static void execute(Thread& t) {
         const uint64_t target = regs[reg];
         p += 10;
         const uint64_t sb = SCOPE_BASE;
-        t.frames.push_back(Frame{p, t.stackPtr, t.scopeDepth, regs[14], regs[15], t.fnBase});
+        t.frames.push_back(Frame{p, t.stackPtr, t.scopeDepth, regs[14], regs[15],
+                                  regs[9], regs[10], regs[11], regs[12], regs[13], t.fnBase});
         regs[15] = reinterpret_cast<uint64_t>(t.stack + sb + argOff);
         regs[14] = reinterpret_cast<uint64_t>(t.stack + sb + retOff);
+        regs[9] = reinterpret_cast<uint64_t>(&mod.sizeField);
+        regs[10] = reinterpret_cast<uint64_t>(&t);
+        regs[11] = reinterpret_cast<uint64_t>(vm.mgr.get());
+        regs[12] = reinterpret_cast<uint64_t>(base);
         p = reinterpret_cast<const uint8_t*>(target);
         t.fnBase = static_cast<uint32_t>(p - base); // 间接目标：按落点重算函数基址
         DISPATCH;
@@ -603,6 +622,12 @@ static void execute(Thread& t) {
         t.fnBase = f.fnBase;
         regs[14] = f.r14;
         regs[15] = f.r15;
+        // 不变量按当前线程重算（调用前实参准备可能覆盖过 R9..R11）
+        regs[9] = reinterpret_cast<uint64_t>(&mod.sizeField);
+        regs[10] = reinterpret_cast<uint64_t>(&t);
+        regs[11] = reinterpret_cast<uint64_t>(vm.mgr.get());
+        regs[12] = reinterpret_cast<uint64_t>(base);
+        regs[13] = f.r13;
         DISPATCH;
     }
 
@@ -1082,7 +1107,8 @@ static void execute(Thread& t) {
         if (!target) goto L_TRAP;
         p += 10;
         const uint64_t sb = SCOPE_BASE;
-        t.frames.push_back(Frame{p, t.stackPtr, t.scopeDepth, regs[14], regs[15], t.fnBase});
+        t.frames.push_back(Frame{p, t.stackPtr, t.scopeDepth, regs[14], regs[15],
+                                  regs[9], regs[10], regs[11], regs[12], regs[13], t.fnBase});
         regs[15] = reinterpret_cast<uint64_t>(t.stack + sb + argOff);
         regs[14] = reinterpret_cast<uint64_t>(t.stack + sb + retOff);
         using NativeFn = void (*)(Thread*);
@@ -1258,7 +1284,8 @@ Thread* VM::createThread(Process* pr, uint16_t funcIdx, const uint8_t* args, uin
     t->regs[14] = reinterpret_cast<uint64_t>(t->stack + argSize); // 返回值地址
     t->stackPtr = argSize + f.retSize;
     t->scopeDepth = 0;
-    t->frames.push_back(Frame{nullptr, t->stackPtr, 0, t->regs[14], t->regs[15], f.entry});
+    t->frames.push_back(Frame{nullptr, t->stackPtr, 0, t->regs[14], t->regs[15],
+                              t->regs[9], t->regs[10], t->regs[11], t->regs[12], t->regs[13], f.entry});
     t->fnBase = f.entry;
     t->p = t->base + f.entry;
 

@@ -338,7 +338,8 @@ inline void jitCallNativeImpl(Thread* t, uint32_t reg, uint32_t argOff, uint32_t
     const uint64_t target = t->regs[reg & 0x0F];
     if (!target) { t->state.store(2); return; }
     const uint64_t sb = t->scopeBase();
-    t->frames.push_back(Frame{t->p, t->stackPtr, t->scopeDepth, t->regs[14], t->regs[15], t->fnBase});
+    t->frames.push_back(Frame{t->p, t->stackPtr, t->scopeDepth, t->regs[14], t->regs[15],
+                              t->regs[9], t->regs[10], t->regs[11], t->regs[12], t->regs[13], t->fnBase});
     t->regs[15] = reinterpret_cast<uint64_t>(t->stack + sb + argOff);
     t->regs[14] = reinterpret_cast<uint64_t>(t->stack + sb + retOff);
     reinterpret_cast<JitFn>(target)(t);
@@ -720,7 +721,8 @@ extern "C" inline void jitCallImpl(Thread* t, uint32_t idx, uint32_t argOff, uin
     if (idx >= m.funcCount()) { t->state.store(2); return; }
     const auto& fn = m.fn(static_cast<uint16_t>(idx));
     const uint64_t sb = t->scopeBase();
-    t->frames.push_back(Frame{t->p, t->stackPtr, t->scopeDepth, t->regs[14], t->regs[15], t->fnBase});
+    t->frames.push_back(Frame{t->p, t->stackPtr, t->scopeDepth, t->regs[14], t->regs[15],
+                              t->regs[9], t->regs[10], t->regs[11], t->regs[12], t->regs[13], t->fnBase});
     t->regs[15] = reinterpret_cast<uint64_t>(t->stack + sb + argOff);
     t->regs[14] = reinterpret_cast<uint64_t>(t->stack + sb + retOff);
     t->fnBase = fn.entry;
