@@ -219,6 +219,7 @@ struct TraceRingEntry { uint32_t pc; uint8_t op; };
 TraceRingEntry gRing[64];
 uint32_t gRingPos = 0;
 bool gTraceRing = false;
+bool gBadPc = false;   // 开启后检查取指偏移是否越界（诊断用）
 class Jit; // jit.hpp
 
 struct Frame {
@@ -278,11 +279,22 @@ struct Thread {
         while (ns < need) ns *= 2;
         auto* nb = new uint8_t[ns];
         if (stack && stackPtr) std::memcpy(nb, stack, stackPtr);
-        // 栈搬迁后修正仍指向旧栈的 R14/R15
-        for (int r = 14; r <= 15; ++r) {
-            const uint64_t v = regs[r];
-            if (stack && v >= reinterpret_cast<uint64_t>(stack) && v < reinterpret_cast<uint64_t>(stack) + stackSize)
-                regs[r] = reinterpret_cast<uint64_t>(nb) + (v - reinterpret_cast<uint64_t>(stack));
+        // 栈搬迁后修正所有仍指向旧栈的指针：R14/R15，以及 scope[] 里存的
+        // 各层帧基址（SCOPE_BASE = scope[depth-1]）。漏掉 scope 会让后续
+        // SLOT(off) 落在已释放的旧栈上 → 取指/读写跑到野指针。
+        if (stack) {
+            const uint64_t lo = reinterpret_cast<uint64_t>(stack);
+            const uint64_t hi = lo + stackSize;
+            auto fix = [&](uint64_t v) -> uint64_t {
+                return (v >= lo && v < hi) ? reinterpret_cast<uint64_t>(nb) + (v - lo) : v;
+            };
+            // 注意：stackPtr / scope[] 存的是**字节偏移**（不是指针），不能修正；
+            // 只有 R14/R15 与 handler 的 r14/r15 是指向栈内的真指针。
+            for (int r = 14; r <= 15; ++r) regs[r] = fix(regs[r]);
+            for (auto& h : handlers) {
+                h.r14 = fix(h.r14);
+                h.r15 = fix(h.r15);
+            }
         }
         delete[] stack;
         stack = nb;
@@ -513,6 +525,18 @@ static void execute(Thread& t) {
     }
 
 #define DISPATCH do { \
+    if (__builtin_expect(gBadPc, 0)) { \
+        const long long _o = (long long)(p - base); \
+        const long long _n = (long long)mod.frozenBytes; \
+        if (_o < 0 || _o >= _n) { \
+            std::fprintf(stderr, "[bad-pc] pc=%lld code_size=%lld fnBase=%u frames=%zu\n", \
+                         _o, _n, unsigned(t.fnBase), t.frames.size()); \
+            for (size_t _fi = t.frames.size(); _fi > 0; --_fi) { \
+                std::fprintf(stderr, "  #%zu fnBase=%u\n", _fi, t.frames[_fi - 1].fnBase); \
+            } \
+            t.state.store(2); t.exitCode = 1; goto L_END; \
+        } \
+    } \
     if (__builtin_expect(gTraceRing, 0)) { \
         gRing[gRingPos & 63].pc = (uint32_t)(p - base); \
         gRing[gRingPos & 63].op = *p; \
@@ -607,6 +631,21 @@ static void execute(Thread& t) {
         const uint32_t retOff = rdLE<uint32_t>(p + 6);
         const uint64_t target = regs[reg];
         p += 10;
+        // 委托为 null 时调用：C# 会抛 NullReferenceException，J8 里没有异常机制，
+        // 直接跳到 0 会让 PC 变成垃圾值（取指越界）。这里改为安全返回：
+        // 返回值区清零后按普通返回处理。
+        if (target == 0) {
+            // 返回值区：只有确实有返回槽时才清零（retOff=0 可能是无返回值）。
+            if (retOff != 0) {
+                std::memset(t.stack + SCOPE_BASE + retOff, 0, 8);
+            }
+            if (gBadPc) {
+                std::fprintf(stderr, "[null-delegate] pc=%lld fnBase=%u reg=%u retOff=%u\n",
+                             (long long)(p - base), unsigned(t.fnBase), unsigned(reg), unsigned(retOff));
+            }
+            // p 已前移 10 字节（指令长度），这里直接 dispatch，不能再 NEXT(10)。
+            DISPATCH;
+        }
         const uint64_t sb = SCOPE_BASE;
         t.frames.push_back(Frame{p, t.stackPtr, t.scopeDepth, regs[14], regs[15],
                                   regs[9], regs[10], regs[11], regs[12], regs[13], t.fnBase});
