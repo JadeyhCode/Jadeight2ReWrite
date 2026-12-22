@@ -214,6 +214,11 @@ struct VM;
 struct Process;
 struct Thread;
 bool gTracePc = false;   // J8_TRACE_PC=1：逐条打印 PC/opcode（诊断用）
+// 环形缓冲：记录最近 64 条指令的 (pc, op)，trap 时打印（J8_TRACE_RING=1 开启）
+struct TraceRingEntry { uint32_t pc; uint8_t op; };
+TraceRingEntry gRing[64];
+uint32_t gRingPos = 0;
+bool gTraceRing = false;
 class Jit; // jit.hpp
 
 struct Frame {
@@ -508,6 +513,11 @@ static void execute(Thread& t) {
     }
 
 #define DISPATCH do { \
+    if (__builtin_expect(gTraceRing, 0)) { \
+        gRing[gRingPos & 63].pc = (uint32_t)(p - base); \
+        gRing[gRingPos & 63].op = *p; \
+        gRingPos++; \
+    } \
     if (__builtin_expect(gTracePc, 0)) { \
         std::fprintf(stderr, "[pc] off=%lld op=%u fnBase=%u\n", \
                      (long long)(p - base), unsigned(*p), unsigned(t.fnBase)); \
@@ -677,6 +687,24 @@ static void execute(Thread& t) {
         if (!tdValid(td)) goto L_TRAP;
         const uint8_t* addr = (mode == 0) ? SLOT(off)
                                           : reinterpret_cast<const uint8_t*>(loadRaw(SLOT(off), 8));
+        if ((uintptr_t)addr < 0x10000) {
+            std::fprintf(stderr, "[bad-load] pc=%lld fnBase=%u td=%d reg=%d mode=%d off=%u addr=%p\n",
+                         (long long)(p - base), unsigned(t.fnBase), int(td), int(r), int(mode), unsigned(off),
+                         (const void*)addr);
+            if (gTraceRing) {
+                std::fprintf(stderr, "[ring] last %u instrs (pc/op):\n", gRingPos < 64 ? gRingPos : 64u);
+                uint32_t start = gRingPos > 64 ? gRingPos - 64 : 0;
+                for (uint32_t ri = start; ri < gRingPos; ++ri) {
+                    std::fprintf(stderr, "  %u:%u", gRing[ri & 63].pc, unsigned(gRing[ri & 63].op));
+                }
+                std::fprintf(stderr, "\n");
+            }
+            std::fprintf(stderr, "[frames] depth=%zu\n", t.frames.size());
+            for (size_t fi = t.frames.size(); fi > 0; --fi) {
+                std::fprintf(stderr, "  #%zu fnBase=%u\n", fi, t.frames[fi - 1].fnBase);
+            }
+            goto L_TRAP;
+        }
         uint64_t raw = loadRaw(addr, tdBytes(td));
         if (!tdFloat(td) && !tdPtr(td) && tdSigned(td) && tdBytes(td) < 8) raw = signExtend(raw, tdBytes(td));
         regs[r] = raw;
@@ -690,6 +718,12 @@ static void execute(Thread& t) {
         if (!tdValid(td)) goto L_TRAP;
         uint8_t* addr = (mode == 0) ? SLOT(off)
                                     : reinterpret_cast<uint8_t*>(loadRaw(SLOT(off), 8));
+        if ((uintptr_t)addr < 0x10000) {
+            std::fprintf(stderr, "[bad-store] pc=%lld fnBase=%u td=%d reg=%d mode=%d off=%u addr=%p stack=%p scopeBase=%llu stackPtr=%llu\n",
+                         (long long)(p - base), unsigned(t.fnBase), int(td), int(r), int(mode), unsigned(off),
+                         (void*)addr, (void*)t.stack, (unsigned long long)t.scopeBase(), (unsigned long long)t.stackPtr);
+            goto L_TRAP;
+        }
         storeRaw(addr, regs[r], tdBytes(td));
         NEXT(8);
     }
@@ -731,6 +765,12 @@ static void execute(Thread& t) {
         const uint64_t n = rdLE<uint64_t>(p + 19);
         uint8_t* dst = (dm == 0) ? SLOT(dOff) : reinterpret_cast<uint8_t*>(loadRaw(SLOT(dOff), 8));
         const uint8_t* src = (sm == 0) ? SLOT(sOff) : reinterpret_cast<const uint8_t*>(loadRaw(SLOT(sOff), 8));
+        if ((uintptr_t)dst < 0x10000 || (uintptr_t)src < 0x10000) {
+            std::fprintf(stderr, "[bad-memcpy] pc=%lld fnBase=%u dst=%p src=%p n=%llu\n",
+                         (long long)(p - base), unsigned(t.fnBase), (void*)dst, (const void*)src,
+                         (unsigned long long)n);
+            goto L_TRAP;
+        }
         std::memcpy(dst, src, static_cast<size_t>(n));
         NEXT(27);
     }
