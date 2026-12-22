@@ -722,6 +722,16 @@ static void execute(Thread& t) {
             std::fprintf(stderr, "[bad-store] pc=%lld fnBase=%u td=%d reg=%d mode=%d off=%u addr=%p stack=%p scopeBase=%llu stackPtr=%llu\n",
                          (long long)(p - base), unsigned(t.fnBase), int(td), int(r), int(mode), unsigned(off),
                          (void*)addr, (void*)t.stack, (unsigned long long)t.scopeBase(), (unsigned long long)t.stackPtr);
+            std::fprintf(stderr, "  regs[10]=%p (&Thread should be) regs[12]=%p\n",
+                         (void*)regs[10], (void*)regs[12]);
+            if (gTraceRing) {
+                std::fprintf(stderr, "[ring] last instrs (pc/op):");
+                uint32_t start = gRingPos > 64 ? gRingPos - 64 : 0;
+                for (uint32_t ri = start; ri < gRingPos; ++ri) {
+                    std::fprintf(stderr, " %u:%u", gRing[ri & 63].pc, unsigned(gRing[ri & 63].op));
+                }
+                std::fprintf(stderr, "\n");
+            }
             goto L_TRAP;
         }
         storeRaw(addr, regs[r], tdBytes(td));
