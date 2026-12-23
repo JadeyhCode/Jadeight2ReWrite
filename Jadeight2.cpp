@@ -881,7 +881,7 @@ static void execute(Thread& t) {
         // 结构体返回值可能指向被调函数已弹出的栈帧：地址落在当前 stackPtr 之上
         // （栈向下增长，已弹出区域 = [stack+stackPtr, stack+stackSize)）。这种拷贝
         // 拿到的是失效帧的内容，必须显式报出来，否则后面表现为随机垃圾指针。
-        if (gBadPc && t.stack && (const uint8_t*)src >= t.stack + t.stackPtr
+        if (gBadPc && n >= 8 && t.stack && (const uint8_t*)src >= t.stack + t.stackPtr
                 && (const uint8_t*)src < t.stack + t.stackSize) {
             std::fprintf(stderr, "[stale-stack-copy] pc=%lld fnBase=%u src=+%llu n=%llu\n",
                          (long long)(p - base), unsigned(t.fnBase),
