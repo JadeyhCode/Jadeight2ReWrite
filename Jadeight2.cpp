@@ -20,6 +20,9 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <signal.h>
+#include <cstdlib>
+#include <cstring>
 
 #include <algorithm>
 #include <atomic>
@@ -222,6 +225,46 @@ bool gTraceRing = false;
 bool gBadPc = false;   // 开启后检查取指偏移是否越界（诊断用）
 class Jit; // jit.hpp
 
+// ---- native 崩溃诊断（J8_CRASH_DIAG=1）----
+// bad-load/bad-store 只拦 addr < 0x10000；垃圾指针（如 0x61a8...）会绕过检查
+// 直接解引用 → j8run 原生 SIGSEGV，连 VM 的 trap 信息都拿不到。这里装一个
+// SIGSEGV handler，把 ring trace、当前 pc/fnBase 与调用栈打到 stderr。
+static volatile sig_atomic_t gCrashDiag = 0;
+static const uint8_t* gCurBase = nullptr;
+static const uint8_t* gCurPc = nullptr;
+static uint32_t gCurFnBase = 0;
+static const char* gCurFnName = nullptr;
+static const void* gCurThread = nullptr;
+static void (*gCrashFrameDumper)(void) = nullptr;
+static void crashDiagHandler(int sig, siginfo_t* si, void* uctx) {
+    if (!gCrashDiag) { _exit(128 + sig); }
+    std::fprintf(stderr, "[native-crash] signal=%d addr=%p pc=%p off=%lld fnBase=%u fn=%s\n",
+                 sig, si ? si->si_addr : nullptr, (const void*)gCurPc,
+                 gCurBase && gCurPc ? (long long)(gCurPc - gCurBase) : -1LL,
+                 unsigned(gCurFnBase), gCurFnName ? gCurFnName : "?");
+    if (gCrashFrameDumper) { gCrashFrameDumper(); }
+    if (gTraceRing) {
+        std::fprintf(stderr, "[ring] last %u instrs (pc/op):", gRingPos < 64 ? gRingPos : 64u);
+        uint32_t start = gRingPos > 64 ? gRingPos - 64 : 0;
+        for (uint32_t ri = start; ri < gRingPos; ++ri) {
+            std::fprintf(stderr, " %u:%u", gRing[ri & 63].pc, unsigned(gRing[ri & 63].op));
+        }
+        std::fprintf(stderr, "\n");
+    }
+    _exit(128 + sig);
+}
+static void installCrashDiag() {
+    gCrashDiag = std::getenv("J8_CRASH_DIAG") != nullptr;
+    if (!gCrashDiag) { return; }
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = crashDiagHandler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+}
+
 struct Frame {
     const uint8_t* retP = nullptr; // 返回地址（调用点之后）
     uint64_t stackPtr = 0;         // 调用者的 stackPtr = 被调函数的帧基址
@@ -317,6 +360,15 @@ struct Thread {
         delete[] scope; scope = nullptr; scopeCap = 0;
     }
 };
+
+static void dumpCrashFrames() {
+    const Thread* th = static_cast<const Thread*>(gCurThread);
+    if (th == nullptr) { return; }
+    std::fprintf(stderr, "[native-crash] frames depth=%zu:\n", th->frames.size());
+    for (size_t fi = th->frames.size(); fi > 0; --fi) {
+        std::fprintf(stderr, "  #%zu fnBase=%u\n", fi, th->frames[fi - 1].fnBase);
+    }
+}
 
 struct Process {
     uint32_t pid = 0;
@@ -478,6 +530,11 @@ static void execute(Thread& t) {
     const uint8_t* base = t.base;
     const uint8_t* p = t.p;
     uint64_t* regs = t.regs;
+    static bool _crashDiagInstalled = false;
+    if (!_crashDiagInstalled) { installCrashDiag(); _crashDiagInstalled = true; }
+    gCurBase = base;
+    gCurThread = &t;
+    gCrashFrameDumper = dumpCrashFrames;
 
     static void* tbl[256];
     static std::atomic<bool> tblInit{false};
@@ -537,7 +594,14 @@ static void execute(Thread& t) {
             t.state.store(2); t.exitCode = 1; goto L_END; \
         } \
     } \
-    if (__builtin_expect(gTraceRing, 0)) { \
+    if (__builtin_expect(gCrashDiag, 0)) { \
+        gCurPc = p; gCurFnBase = t.fnBase; \
+        if (gTraceRing) { \
+            gRing[gRingPos & 63].pc = (uint32_t)(p - base); \
+            gRing[gRingPos & 63].op = *p; \
+            gRingPos++; \
+        } \
+    } else if (__builtin_expect(gTraceRing, 0)) { \
         gRing[gRingPos & 63].pc = (uint32_t)(p - base); \
         gRing[gRingPos & 63].op = *p; \
         gRingPos++; \
