@@ -520,6 +520,16 @@ static const uint8_t* unwindToHandler(Thread& t, const char* msg) {
 
 static void uncaughtError(Thread& t) {
     std::fprintf(stderr, "jadeight: uncaught error: %s\n", t.errorMsg[0] ? t.errorMsg : "unknown error");
+    if (std::getenv("J8_CRASH_DIAG")) {
+        const char* base = reinterpret_cast<const char*>(t.base);
+        std::fprintf(stderr, "[uncaught] pc=%lld fnBase=%u\n",
+                     (long long)(reinterpret_cast<const char*>(t.p) - base),
+                     unsigned(t.fnBase));
+        if (t.fnBase != 0 || t.p != t.base) {
+            std::fprintf(stderr, "[uncaught] op=%u\n", unsigned(*t.p));
+        }
+        dumpCrashFrames();
+    }
     t.state.store(2);
     t.exitCode = 3;
 }
