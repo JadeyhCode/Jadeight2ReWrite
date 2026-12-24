@@ -25,6 +25,7 @@
 #include <cstring>
 
 #include <algorithm>
+#include <set>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -897,6 +898,16 @@ static void execute(Thread& t) {
                          (long long)(p - base), unsigned(t.fnBase),
                          (unsigned long long)((const uint8_t*)src - t.stack),
                          (unsigned long long)n);
+            // J8_STACK_DIAG=1：每个 pc 第一次出现时打印调用栈，便于定位热点调用者
+            static bool stackDiag = std::getenv("J8_STACK_DIAG") != nullptr;
+            static std::set<long long> seenPc;
+            if (stackDiag && seenPc.insert((long long)(p - base)).second) {
+                std::fprintf(stderr, "  [stack] frames=%zu:", t.frames.size());
+                for (size_t _fi = t.frames.size(); _fi > 0; --_fi) {
+                    std::fprintf(stderr, " %u", unsigned(t.frames[_fi - 1].fnBase));
+                }
+                std::fprintf(stderr, "\n");
+            }
         }
         if ((uintptr_t)dst < 0x10000 || (uintptr_t)src < 0x10000) {
             std::fprintf(stderr, "[bad-memcpy] pc=%lld fnBase=%u dst=%p src=%p n=%llu\n",
