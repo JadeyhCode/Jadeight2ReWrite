@@ -234,17 +234,31 @@ static volatile sig_atomic_t gCrashDiag = 0;
 static const uint8_t* gCurBase = nullptr;
 static const uint8_t* gCurPc = nullptr;
 static uint32_t gCurFnBase = 0;
+static uint32_t gCurLoadOff = 0;
+static uint64_t gCurLdStable = 0;
 static const char* gCurFnName = nullptr;
 static const void* gCurThread = nullptr;
 static void (*gCrashFrameDumper)(void) = nullptr;
 static void crashDiagHandler(int sig, siginfo_t* si, void* uctx) {
     if (!gCrashDiag) { _exit(128 + sig); }
+    {
+        ucontext_t* uc = static_cast<ucontext_t*>(uctx);
+        if (uc) {
+            const auto& gr = uc->uc_mcontext.gregs;
+            std::fprintf(stderr, "[native-crash] rip=%p rsp=%p rbp=%p rdi=%p rsi=%p rdx=%p rcx=%p r8=%p r9=%p\n",
+                         (void*)gr[REG_RIP], (void*)gr[REG_RSP], (void*)gr[REG_RBP],
+                         (void*)gr[REG_RDI], (void*)gr[REG_RSI], (void*)gr[REG_RDX],
+                         (void*)gr[REG_RCX], (void*)gr[REG_R8], (void*)gr[REG_R9]);
+        }
+    }
     std::fprintf(stderr, "[native-crash] signal=%d addr=%p pc=%p off=%lld fnBase=%u fn=%s\n",
                  sig, si ? si->si_addr : nullptr, (const void*)gCurPc,
                  gCurBase && gCurPc ? (long long)(gCurPc - gCurBase) : -1LL,
                  unsigned(gCurFnBase), gCurFnName ? gCurFnName : "?");
+    std::fprintf(stderr, "[native-crash] lastLoadOff=%u sizeField=%zu\n",
+                 unsigned(gCurLoadOff), size_t(gCurLdStable ? *reinterpret_cast<const size_t*>(gCurLdStable) : 0));
     if (gCrashFrameDumper) { gCrashFrameDumper(); }
-    if (gTraceRing) {
+    if (gTraceRing || gBadPc) {
         std::fprintf(stderr, "[ring] last %u instrs (pc/op):", gRingPos < 64 ? gRingPos : 64u);
         uint32_t start = gRingPos > 64 ? gRingPos - 64 : 0;
         for (uint32_t ri = start; ri < gRingPos; ++ri) {
@@ -605,14 +619,9 @@ static void execute(Thread& t) {
             t.state.store(2); t.exitCode = 1; goto L_END; \
         } \
     } \
-    if (__builtin_expect(gCrashDiag, 0)) { \
-        gCurPc = p; gCurFnBase = t.fnBase; \
-        if (gTraceRing) { \
-            gRing[gRingPos & 63].pc = (uint32_t)(p - base); \
-            gRing[gRingPos & 63].op = *p; \
-            gRingPos++; \
-        } \
-    } else if (__builtin_expect(gTraceRing, 0)) { \
+    gCurPc = p; gCurBase = base; gCurFnBase = t.fnBase; gCurThread = &t; \
+    gCurLdStable = reinterpret_cast<uint64_t>(&mod.sizeField) - 8; \
+    if (__builtin_expect(gTraceRing || gBadPc, 0)) { \
         gRing[gRingPos & 63].pc = (uint32_t)(p - base); \
         gRing[gRingPos & 63].op = *p; \
         gRingPos++; \
@@ -797,8 +806,14 @@ static void execute(Thread& t) {
         const uint8_t r = p[2] & 0x0F;
         const uint8_t mode = p[3];
         const uint32_t off = rdLE<uint32_t>(p + 4);
+        gCurLoadOff = off;
         if (gTracePc) std::fprintf(stderr, "  [load] off=%u mode=%u sb=%llu\n", off, unsigned(mode), (unsigned long long)SCOPE_BASE);
         if (!tdValid(td)) goto L_TRAP;
+        if (off >= mod.sizeField) {
+            std::fprintf(stderr, "[bad-global] LOAD off=%u globalBytes=%zu pc=%lld fnBase=%u\n",
+                         off, mod.sizeField, (long long)(p - base), unsigned(t.fnBase));
+            goto L_TRAP;
+        }
         const uint8_t* addr = (mode == 0) ? SLOT(off)
                                           : reinterpret_cast<const uint8_t*>(loadRaw(SLOT(off), 8));
         if ((uintptr_t)addr < 0x10000) {
@@ -817,6 +832,16 @@ static void execute(Thread& t) {
             for (size_t fi = t.frames.size(); fi > 0; --fi) {
                 std::fprintf(stderr, "  #%zu fnBase=%u\n", fi, t.frames[fi - 1].fnBase);
             }
+            if (std::getenv("J8_BAD_DIAG")) {
+                const uint64_t* a = reinterpret_cast<const uint64_t*>(regs[15]);
+                std::fprintf(stderr, "  [args] r15=%p scopeBase=%llu stackPtr=%llu closureEnv=%p\n",
+                             (const void*)regs[15], (unsigned long long)SCOPE_BASE,
+                             (unsigned long long)t.stackPtr, (void*)t.closureEnv);
+                if (a) {
+                    std::fprintf(stderr, "  [args] q0=%p q1=%p q2=%p q3=%p q4=%p\n",
+                                 (void*)a[0], (void*)a[1], (void*)a[2], (void*)a[3], (void*)a[4]);
+                }
+            }
             goto L_TRAP;
         }
         uint64_t raw = loadRaw(addr, tdBytes(td));
@@ -830,6 +855,11 @@ static void execute(Thread& t) {
         const uint8_t mode = p[3];
         const uint32_t off = rdLE<uint32_t>(p + 4);
         if (!tdValid(td)) goto L_TRAP;
+        if (off >= mod.sizeField) {
+            std::fprintf(stderr, "[bad-global] STORE off=%u globalBytes=%zu pc=%lld fnBase=%u\n",
+                         off, mod.sizeField, (long long)(p - base), unsigned(t.fnBase));
+            goto L_TRAP;
+        }
         uint8_t* addr = (mode == 0) ? SLOT(off)
                                     : reinterpret_cast<uint8_t*>(loadRaw(SLOT(off), 8));
         if ((uintptr_t)addr < 0x10000) {
@@ -900,13 +930,17 @@ static void execute(Thread& t) {
                          (unsigned long long)n);
             // J8_STACK_DIAG=1：每个 pc 第一次出现时打印调用栈，便于定位热点调用者
             static bool stackDiag = std::getenv("J8_STACK_DIAG") != nullptr;
-            static std::set<long long> seenPc;
-            if (stackDiag && seenPc.insert((long long)(p - base)).second) {
-                std::fprintf(stderr, "  [stack] frames=%zu:", t.frames.size());
-                for (size_t _fi = t.frames.size(); _fi > 0; --_fi) {
-                    std::fprintf(stderr, " %u", unsigned(t.frames[_fi - 1].fnBase));
+            static std::set<std::string> seenStack;
+            if (stackDiag) {
+                std::string _key = std::to_string((long long)(p - base));
+                for (const auto& _f : t.frames) { _key += ":"; _key += std::to_string(unsigned(_f.fnBase)); }
+                if (seenStack.insert(_key).second) {
+                    std::fprintf(stderr, "  [stack] frames=%zu:", t.frames.size());
+                    for (size_t _fi = t.frames.size(); _fi > 0; --_fi) {
+                        std::fprintf(stderr, " %u", unsigned(t.frames[_fi - 1].fnBase));
+                    }
+                    std::fprintf(stderr, "\n");
                 }
-                std::fprintf(stderr, "\n");
             }
         }
         if ((uintptr_t)dst < 0x10000 || (uintptr_t)src < 0x10000) {
@@ -1236,6 +1270,26 @@ static void execute(Thread& t) {
             RAISE(mbuf);
         }
         const ffi_cif* cif = externFn[idx].cif;
+        /* extern 帧窗口（[ret][args...]）若超出当前作用域帧容量，说明 j8c 的
+           argsOff/baseOff 计算错了（>8 实参路径曾把 baseOff 当 argOff 传），
+           直接 trap 而不是让 libffi 解引用野指针造成 native SIGSEGV。 */
+        const uint64_t frameEnd = t.stackPtr;
+        const uint64_t winEnd = SCOPE_BASE + std::max(argOff, retOff) + 8;
+        if (winEnd > frameEnd + 64) {
+            std::fprintf(stderr, "[bad-extern-frame] idx=%u argOff=%u retOff=%u scopeBase=%llu stackPtr=%llu\n",
+                         unsigned(idx), argOff, retOff, (unsigned long long)SCOPE_BASE,
+                         (unsigned long long)t.stackPtr);
+            goto L_TRAP;
+        }
+        if (std::getenv("J8_EXTERN_DIAG")) {
+            std::fprintf(stderr, "[extern] idx=%u nargs=%u argOff=%u retOff=%u pc=%lld fnBase=%u\n",
+                         unsigned(idx), unsigned(cif->nargs), argOff, retOff,
+                         (long long)(p - base), unsigned(t.fnBase));
+            for (unsigned i = 0; i < cif->nargs && i < 64; ++i) {
+                std::fprintf(stderr, "  arg%u size=%u val=%p\n", i, unsigned(cif->arg_types[i]->size),
+                             (void*)loadRaw(SLOT(argOff) + (i ? 0 : 0), 8));
+            }
+        }
         void* avalue[64];
         uint8_t* ap = SLOT(argOff);
         for (unsigned i = 0; i < cif->nargs && i < 64; ++i) { avalue[i] = ap; ap += cif->arg_types[i]->size; }
