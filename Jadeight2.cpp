@@ -809,11 +809,6 @@ static void execute(Thread& t) {
         gCurLoadOff = off;
         if (gTracePc) std::fprintf(stderr, "  [load] off=%u mode=%u sb=%llu\n", off, unsigned(mode), (unsigned long long)SCOPE_BASE);
         if (!tdValid(td)) goto L_TRAP;
-        if (off >= mod.sizeField) {
-            std::fprintf(stderr, "[bad-global] LOAD off=%u globalBytes=%zu pc=%lld fnBase=%u\n",
-                         off, mod.sizeField, (long long)(p - base), unsigned(t.fnBase));
-            goto L_TRAP;
-        }
         const uint8_t* addr = (mode == 0) ? SLOT(off)
                                           : reinterpret_cast<const uint8_t*>(loadRaw(SLOT(off), 8));
         if ((uintptr_t)addr < 0x10000) {
@@ -855,11 +850,6 @@ static void execute(Thread& t) {
         const uint8_t mode = p[3];
         const uint32_t off = rdLE<uint32_t>(p + 4);
         if (!tdValid(td)) goto L_TRAP;
-        if (off >= mod.sizeField) {
-            std::fprintf(stderr, "[bad-global] STORE off=%u globalBytes=%zu pc=%lld fnBase=%u\n",
-                         off, mod.sizeField, (long long)(p - base), unsigned(t.fnBase));
-            goto L_TRAP;
-        }
         uint8_t* addr = (mode == 0) ? SLOT(off)
                                     : reinterpret_cast<uint8_t*>(loadRaw(SLOT(off), 8));
         if ((uintptr_t)addr < 0x10000) {
