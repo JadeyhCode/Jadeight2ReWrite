@@ -143,6 +143,7 @@ enum Op : uint8_t {
 
     // ---- 0x70 转换 ----
     OP_CVT         = 0x70, // srcTd, dstTd
+    OP_CLOSURE_ENV_SLOT = 0x71, // off u32：将帧内 SLOT(off) 的值写入当前线程 closureEnv（Thread+200）
 
     // ---- 0x80 系统 / IO / FFI ----
     OP_COUT        = 0x80, // td（TD_U8 按字符打印，其余按数值/浮点）
@@ -200,7 +201,7 @@ enum CmpSub : uint8_t { CMP_LT = 0, CMP_LE = 1, CMP_EQ = 2, CMP_NE = 3, CMP_GT =
         case OP_RET: return "RET";             case OP_JMP_IND: return "JMP_IND";
         case OP_STACK_INIT: return "STACK_INIT"; case OP_SCOPE_PUSH: return "SCOPE_PUSH";
         case OP_SCOPE_POP: return "SCOPE_POP"; case OP_STACK_MOVE: return "STACK_MOVE";
-        case OP_STACK_ALLOC: return "STACK_ALLOC";
+        case OP_STACK_ALLOC: return "STACK_ALLOC"; case OP_CLOSURE_ENV_SLOT: return "CLOSURE_ENV_SLOT";
         case OP_LOAD: return "LOAD";           case OP_STORE: return "STORE";
         case OP_LEA: return "LEA";             case OP_NEW_HEAP: return "NEW_HEAP";
         case OP_DEL_HEAP: return "DEL_HEAP";   case OP_NEW_ARRAY: return "NEW_ARRAY";
@@ -311,6 +312,7 @@ template <class F>
         case OP_LOAD: case OP_STORE: case OP_ATOMIC_LOAD: case OP_ATOMIC_STORE:
         case OP_ATOMIC_XCHG: case OP_ATOMIC_CAS: case OP_ATOMIC_ADD:
             return 8;
+        case OP_CLOSURE_ENV_SLOT: return 5u;
         case OP_STACK_INIT: case OP_STACK_ALLOC: case OP_CALL_IND:
         case OP_PROC_WAIT:
             return op == OP_CALL_IND ? 10u : 9u;
@@ -458,6 +460,7 @@ public:
             return 8;
         case OP_STACK_INIT: case OP_STACK_ALLOC: case OP_PROC_WAIT:
             return 9;
+        case OP_CLOSURE_ENV_SLOT: return 5;
         case OP_CALL_IND:
             return 10;
         case OP_EXTERN_CALL: return 10;

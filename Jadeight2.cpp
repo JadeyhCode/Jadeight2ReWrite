@@ -588,7 +588,7 @@ static void execute(Thread& t) {
         tbl[OP_SHL] = &&L_SHL; tbl[OP_SHR] = &&L_SHR; tbl[OP_AND] = &&L_AND;
         tbl[OP_OR] = &&L_OR;   tbl[OP_XOR] = &&L_XOR; tbl[OP_NOT] = &&L_NOT;
         tbl[OP_CMP] = &&L_CMP; tbl[OP_SQRT] = &&L_SQRT; tbl[OP_LOG] = &&L_LOG;
-        tbl[OP_CVT] = &&L_CVT; tbl[OP_COUT] = &&L_COUT;
+        tbl[OP_CVT] = &&L_CVT; tbl[OP_CLOSURE_ENV_SLOT] = &&L_CLOSURE_ENV_SLOT; tbl[OP_COUT] = &&L_COUT;
         tbl[OP_GET_SYSTEM] = &&L_GET_SYSTEM; tbl[OP_EXTERN_CALL] = &&L_EXTERN_CALL;
         tbl[OP_DL_REG] = &&L_DL_REG; tbl[OP_DL_CALL] = &&L_DL_CALL;
         tbl[OP_JIT_SUBMIT] = &&L_JIT_SUBMIT;
@@ -807,7 +807,6 @@ static void execute(Thread& t) {
         const uint8_t mode = p[3];
         const uint32_t off = rdLE<uint32_t>(p + 4);
         gCurLoadOff = off;
-        if (gTracePc) std::fprintf(stderr, "  [load] off=%u mode=%u sb=%llu\n", off, unsigned(mode), (unsigned long long)SCOPE_BASE);
         if (!tdValid(td)) goto L_TRAP;
         const uint8_t* addr = (mode == 0) ? SLOT(off)
                                           : reinterpret_cast<const uint8_t*>(loadRaw(SLOT(off), 8));
@@ -1182,6 +1181,12 @@ static void execute(Thread& t) {
     }
 
     // ---------------- 转换（src/dst 两个 td，符号只在这里真正需要） ----------------
+    L_CLOSURE_ENV_SLOT: {
+        const uint32_t off = rdLE<uint32_t>(p + 1);
+        // SLOT(off) 中存放的是 &env（指向句柄 env 字段的地址），故解引用两次取到真正的 env 指针
+        t.closureEnv = loadRaw(reinterpret_cast<const uint8_t*>(loadRaw(SLOT(off), 8)), 8);
+        NEXT(5);
+    }
     L_CVT: {
         const uint8_t src = p[1], dst = p[2];
         p += 3;
