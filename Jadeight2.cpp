@@ -376,6 +376,11 @@ struct Thread {
     }
 };
 
+// ---- 调试钩子（j8dbg 用；为空时零开销，不影响 j8run/VM 行为）----
+typedef void (*J8DebugHookFn)(Thread& t, uint32_t pc, uint32_t fnBase, void* user);
+J8DebugHookFn gJ8DebugHook = nullptr;
+void* gJ8DebugUser = nullptr;
+
 static void dumpCrashFrames() {
     const Thread* th = static_cast<const Thread*>(gCurThread);
     if (th == nullptr) { return; }
@@ -629,6 +634,9 @@ static void execute(Thread& t) {
     if (__builtin_expect(gTracePc, 0)) { \
         std::fprintf(stderr, "[pc] off=%lld op=%u fnBase=%u\n", \
                      (long long)(p - base), unsigned(*p), unsigned(t.fnBase)); \
+    } \
+    if (__builtin_expect(gJ8DebugHook != nullptr, 0)) { \
+        gJ8DebugHook(t, (uint32_t)(p - base), t.fnBase, gJ8DebugUser); \
     } \
     goto *tbl[*p]; } while (0)
 #define NEXT(n)  do { p += (n); DISPATCH; } while (0)
@@ -891,6 +899,19 @@ static void execute(Thread& t) {
     }
     L_NEW_ARRAY: {
         const uint64_t size = rdLE<uint64_t>(p + 1);
+        {
+            static uint64_t s_wstart = 0, s_wbytes = 0; static int s_wlogs = 0;
+            uint64_t s_now = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (s_now - s_wstart > 2000) { s_wstart = s_now; s_wbytes = 0; s_wlogs = 0; }
+            s_wbytes += size;
+            if (s_wbytes > 150000000ULL && s_wlogs < 4) {
+                s_wlogs++;
+                fprintf(stderr, "[alloc-rate] window=%llu MB fnBase=%u instr_off=%lld arr_size=%llu\n",
+                        (unsigned long long)(s_wbytes/1048576ULL), (unsigned)t.fnBase,
+                        (long long)((p - base)), (unsigned long long)size);
+                fflush(stderr);
+            }
+        }
         const uint32_t off = rdLE<uint32_t>(p + 9);
         storeRaw(SLOT(off), reinterpret_cast<uint64_t>(new uint8_t[size ? size : 1]), 8);
         NEXT(13);
