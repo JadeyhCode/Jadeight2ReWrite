@@ -380,6 +380,15 @@ struct Thread {
 typedef void (*J8DebugHookFn)(Thread& t, uint32_t pc, uint32_t fnBase, void* user);
 J8DebugHookFn gJ8DebugHook = nullptr;
 void* gJ8DebugUser = nullptr;
+// 异常/线程结束钩子（j8dbg v0.3：异常断点与 SPMD 线程生命周期；null 时零开销）
+typedef void (*J8DebugExceptionHookFn)(Thread& t, const char* msg, uint32_t pc, uint32_t fnBase, void* user);
+J8DebugExceptionHookFn gJ8DebugExceptionHook = nullptr;
+void* gJ8DebugExceptionUser = nullptr;
+typedef void (*J8DebugThreadEndHookFn)(Thread& t, void* user);
+J8DebugThreadEndHookFn gJ8DebugThreadEndHook = nullptr;
+void* gJ8DebugThreadEndUser = nullptr;
+// 当前正在执行指令的起始 pc（与 gCurPc 区分：后者在指令内部取操作数时会前进）
+static thread_local const uint8_t* gCurInstrPc = nullptr;
 
 static void dumpCrashFrames() {
     const Thread* th = static_cast<const Thread*>(gCurThread);
@@ -625,6 +634,7 @@ static void execute(Thread& t) {
         } \
     } \
     gCurPc = p; gCurBase = base; gCurFnBase = t.fnBase; gCurThread = &t; \
+    gCurInstrPc = p; \
     gCurLdStable = reinterpret_cast<uint64_t>(&mod.sizeField) - 8; \
     if (__builtin_expect(gTraceRing || gBadPc, 0)) { \
         gRing[gRingPos & 63].pc = (uint32_t)(p - base); \
@@ -644,6 +654,9 @@ static void execute(Thread& t) {
 #define SLOT(off)  (t.stack + SCOPE_BASE + (off))
 // 抛出一个错误：有 catch 就跳过去，没有就报错并终止线程
 #define RAISE(msg) do { \
+    if (__builtin_expect(gJ8DebugExceptionHook != nullptr, 0)) { \
+        gJ8DebugExceptionHook(t, (msg), (uint32_t)(gCurInstrPc - base), t.fnBase, gJ8DebugExceptionUser); \
+    } \
     const uint8_t* tg_ = unwindToHandler(t, (msg)); \
     if (!tg_) { uncaughtError(t); goto L_END; } \
     p = tg_; DISPATCH; \
@@ -1594,6 +1607,9 @@ void VM::launch(Thread* t, uint32_t funcIdx) {
     else {
         execute(*t);
         if (t->state.load() == 0) t->state.store(1);
+    }
+    if (__builtin_expect(gJ8DebugThreadEndHook != nullptr, 0)) {
+        gJ8DebugThreadEndHook(*t, gJ8DebugThreadEndUser);
     }
 }
 
